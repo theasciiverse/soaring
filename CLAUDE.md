@@ -147,9 +147,23 @@ David.
 
 ## Prototype (2026-12-07)
 
-`cargo run --release`. One flight in the home valley: off tow at 850 m over
-the club, a ring course (north along the valley, the range's face in ridge
-lift, a spiral of rings up a thermal, final glide), then land on the strip.
+`cargo run --release` (`-c hang`, `para` or `wingsuit`, or keys 1 to 4 in
+flight). One flight per craft in the home valley, each on its own day's
+wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
+
+- **Sailplane**: off tow at 850 m over the club, a ring course (north along
+  the valley, the range's face in ridge lift, a spiral of rings up a
+  thermal, final glide), then land on the strip.
+- **Hang glider** and **paraglider** (asked for 2026-12-07): off a grassy
+  launch on the range's east face into the wind, rings along the face in
+  ridge lift, a thermal out over the valley circled up in a spiral until
+  there is height for the glide home, then the strip.
+- **Wingsuit** (David 2026-12-07: "more downhill in tighter terrain and
+  higher speed"): a running jump off the summit at the head of the gorge,
+  a dive for speed down its sheer headwall, then about 50 s at 210 km/h
+  down a winding slot canyon, roughly 100 m over its floor between 300 m
+  walls, out over the valley where the spur falls away, pull (`p`), land
+  under the canopy.
 
 - `terrain.rs`: a 2048 x 2048 heightfield at 12 m (24.6 km, wraps in every
   direction), baked on every core in about 0.2 s from wrapping value noise:
@@ -161,14 +175,37 @@ lift, a spiral of rings up a thermal, final glide), then land on the strip.
   on sunny ground that lean downwind as they rise (4.5 m/s), each with a
   sink ring and a cumulus at the 2900 m cloud base; ridge lift from the
   wind along the slope, capped, sinking and rough in the lee.
-- `glider.rs`: the polar sink = A v^3 + B n^2 / v (minimum sink 0.55 m/s
-  at 76 km/h, best glide about 1:43), total energy (speed and height
-  trade), coordinated turns, stall below 17.5 m/s times sqrt(n), airbrakes,
-  landing rules (gentle, level, flat ground; the lake is a ditching).
-- `course.rs`: rings laid on a 1:22 glide; the ridge rings found by looking
-  ahead for the best lift at height with a clear line; the spiral 7.5 m a
-  ring at 95 m round its own thermal (the climb worked out from the
-  model). A later ring counts too, those between as missed.
+- The gorge (`terrain.rs`, `gorge()`): a spur built off the range's east
+  face with a slot canyon down its spine, its floor falling 1:3.1 (a
+  little steeper than the suit's best glide) for 3.3 km and winding, walls
+  rising 300 to 400 m within 120 to 160 m of an 80 to 120 m floor, a
+  flat-topped summit and sheer headwall above its head, the spur falling
+  away to the valley at its foot. The east face itself is too short and
+  steep (2 km, nearly a cliff) for a canyon to be cut into it, so the
+  landform is built rather than carved; regular gullies across the whole
+  face were tried and dropped (they looked like slices).
+- `glider.rs`: one polar for each craft, sink = A v^3 + B n^2 / v:
+  sailplane minimum sink 0.55 m/s at 76 km/h, best glide about 1:43; flex
+  hang glider 0.9 m/s, about 13:1; paraglider 1.05 m/s, about 10:1 at 38
+  km/h trim, 56 km/h on the bar; wingsuit about 14 m/s, 3.3:1 near 180
+  km/h; the canopy 40 km/h and 4.5 m/s down. Total energy (speed and
+  height trade), coordinated turns, stall below the stall speed times
+  sqrt(n), airbrakes (sailplane), landing rules per craft (gentle, level,
+  flat ground; the lake is a ditching; the wingsuit never lands).
+  The nose sits at the flight path plus an angle of attack that grows as
+  the speed falls (4 degrees at trim for the sailplane, 6 hang glider, 10
+  wingsuit), and the view and the model follow it: pushing over shows the
+  ground (about -23 degrees while the sailplane accelerates), pulling up
+  the sky.
+- `course.rs`: the sailplane's rings laid on a 1:22 glide, the ridge rings
+  found by looking ahead for the best lift at height with a clear line,
+  the spiral 7.5 m a ring at 95 m round its own thermal. The other crafts'
+  rings are placed by flying a copy of the craft (`fly_to`): each ring
+  where it actually gets to at trim, so a ring is never out of reach; the
+  ridge rings picked where the wind rises best, the climb rings (larger,
+  as the thermal sets the climb) every 40 degrees round the core, faced
+  along the chord they are flown on. A later ring counts too, those
+  between as missed.
 - `render.rs`: per-pixel ray march on every core, tussock, pasture, beech
   forest, rock, snow, braided river and strip by height, slope and noise;
   sun with soft shadows and cloud shadows, sky light, the lake's ripples
@@ -180,11 +217,15 @@ lift, a spiral of rings up a thermal, final glide), then land on the strip.
   keys by release events or the 0.32 s rule, the HUD (height, speed,
   vario, rings, time, next ring, wind, vario tape), session logging.
 - Tests: `cargo test --release` checks the clouds sit over thermals and
-  flies the whole course with an autopilot (all 45 rings, none missed,
-  landed on the strip in about 12 minutes).
+  flies every craft's course with an autopilot: sailplane 45 of 45 rings
+  and the strip in about 13 minutes, hang glider 28 of 28 and the strip,
+  paraglider 54 of 54 and the strip, wingsuit 13 of 13 (one missed and
+  made up) and a canopy landing. `MAP=file.ppm cargo test --release map`
+  draws a hillshade map of the range for looking at.
 - `--bench` (frame time at 100x30: 3.5 ms octants, 1.5 ms half blocks on
-  beast), `--shot FILE` (a 640x360 PPM of the view), `--fly SECS,ROLL,PITCH`
-  and `--cockpit` for screenshots.
+  beast), `--shot FILE` (a 640x360 PPM of the view, printing speed, flight
+  path and nose angle), `--fly SECS,ROLL,PITCH`, `--cockpit` and `-c CRAFT`
+  for screenshots.
 
 Next: sound (the vario's tone above all), the clubhouse and its challenge
 board, more lands, rings and hazards (birds, power lines, rotor), wave
@@ -200,7 +241,6 @@ lift, a better cockpit, gamepad, a ghost of the best run.
 ## Open
 
 - Name: Soaring for now (David, 2026-12-07). Candidate: Tauihi, Māori "to glide in the air, soar" (Te Aka; waka tauihi is a glider); have a te reo speaker confirm before using it. Check Steam and stores before choosing
-- Which kind of craft first: sailplane, hang glider or paraglider
 - How honest the one flight model is (lift, sink, glide ratio, speed to
   fly) under the arcade feel of the courses
 - Which environments and which events make the first playable version

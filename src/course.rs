@@ -7,6 +7,7 @@
 use std::f64::consts::PI;
 
 use crate::air::{wrap_delta, Air, Thermal};
+use crate::glider::{Controls, Craft, Glider, State};
 use crate::math::Vec3;
 use crate::terrain::{self, Terrain, AIRFIELD, AIRFIELD_H, SIZE, STRIP};
 
@@ -32,6 +33,8 @@ pub struct Ring {
 }
 
 pub struct Course {
+    /// Where the flight starts, and its heading.
+    pub start: (Vec3, f64),
     pub rings: Vec<Ring>,
     pub next: usize,
     /// Rings flown past without going through.
@@ -179,7 +182,245 @@ impl Course {
         rings.push(Ring { c: pre, n: heading_vec(PI), r: RING_R, leg: 3 });
         rings.push(Ring { c: thr, n: heading_vec(PI), r: RING_R, leg: 3 });
         log::debug!("course: {} rings, final glide {:.0} m from {:.0} m to {:.0} m", rings.len(), dist, top.c.y, thr.y);
-        Course { rings, next: 0, missed: 0, legs }
+        Course { start: start(), rings, next: 0, missed: 0, legs }
+    }
+
+    /// The wingsuit line: exit from the head of the gorge, down the slot
+    /// canyon between its walls, each ring where a suit flown at its best
+    /// speed gets to, out over the valley where the spur falls away, and
+    /// pull.
+    pub fn wingsuit(t: &Terrain, air: &Air) -> Course {
+        let (gx0, _) = terrain::GORGE;
+        // the exit: on the headwall, well above the canyon's floor
+        // the brink of the summit, where the headwall drops away
+        let mut ex = gx0 - 600.0;
+        let hc = |x: f64| t.height(x, terrain::gorge_z(x));
+        while ex < gx0 && hc(ex + 30.0) > hc(ex) - 15.0 {
+            ex += 5.0;
+        }
+        // a running jump off the edge
+        let top_h = hc(ex);
+        ex += 28.0;
+        let ez = terrain::gorge_z(ex);
+        let pos0 = Vec3::new(ex, top_h + 10.0, ez);
+        // facing down the canyon, at its first bend's line
+        let heading = (gx0 + 180.0 - ex).atan2(terrain::gorge_z(gx0 + 180.0) - ez);
+        let start = (pos0, heading);
+        let mut sim = Glider::new(Craft::Wingsuit, pos0, heading);
+        let mut sim_time = 0.0;
+        let mut rings = Vec::new();
+        let mut s = 180.0;
+        // to where the spur falls away, and one ring out over the valley
+        while s < terrain::GORGE_LEN - 700.0 {
+            let x = gx0 + s;
+            let z = terrain::gorge_z(x);
+            let Some((g, time, _)) = Self::fly_to(&sim, sim_time, x, z, 10.0, air, t) else { break };
+            let dir = Vec3::new(1.0, 0.0, terrain::gorge_z(x + 20.0) - terrain::gorge_z(x - 20.0)) .normalize();
+            let leg = if s < 500.0 { 0 } else if s < terrain::GORGE_LEN - 900.0 { 1 } else { 2 };
+            rings.push(Ring { c: Vec3::new(x, g.pos.y, z), n: dir, r: RING_R * 0.8, leg });
+            sim = g;
+            sim_time = time;
+            s += 200.0;
+        }
+        if let Some(l) = rings.last_mut() {
+            l.leg = 2;
+        }
+        let legs = vec!["Exit! Dive for speed and follow the rings.", "Down the gorge: between the walls, fast.", "Out over the valley: pull the canopy with p, then land."];
+        log::debug!("wingsuit line: exit at {:.0} m, {} rings, last at {:.0} m", start.0.y, rings.len(), rings.last().map_or(0.0, |r| r.c.y));
+        Course { start, rings, next: 0, missed: 0, legs }
+    }
+
+    /// Fly a copy of the craft at trim speed straight for (x, z), as a
+    /// player would, and give back where it gets to, the time then, and
+    /// its lowest height over the ground on the way. None if it lands.
+    fn fly_to(g: &Glider, time: f64, x: f64, z: f64, near: f64, air: &Air, t: &Terrain) -> Option<(Glider, f64, f64)> {
+        let mut g = g.clone();
+        let mut time = time;
+        let dt = 1.0 / 15.0;
+        let mut low = f64::MAX;
+        let steps = if hdist(g.pos, Vec3::new(x, 0.0, z)) > 1500.0 { 15 * 900 } else { 15 * 90 };
+        for _ in 0..steps {
+            let dx = wrap_delta(g.pos.x, x);
+            let dz = wrap_delta(g.pos.z, z);
+            let dist = (dx * dx + dz * dz).sqrt();
+            let behind = dx * g.yaw.sin() + dz * g.yaw.cos() < 0.0;
+            if dist < near || behind && dist < 4.0 * near {
+                return Some((g, time, low));
+            }
+            let err = (dx.atan2(dz) - g.yaw + PI).rem_euclid(2.0 * PI) - PI;
+            let want = (err * 1.6).clamp(-0.75, 0.75);
+            let roll = ((want - g.bank) * 4.0).clamp(-1.0, 1.0);
+            g.update(dt, &Controls { roll: if roll.abs() < 0.05 { 0.0 } else { roll }, pitch: 0.0, auto_level: false, brakes: false }, air, t, time);
+            time += dt;
+            if g.state != State::Flying {
+                return None;
+            }
+            low = low.min(g.agl(t));
+        }
+        None
+    }
+
+    /// A slope-launched flight for a hang glider or paraglider: off the
+    /// main range's valley face into the wind, along the face in ridge
+    /// lift, up a thermal out over the valley in a tight spiral, and down
+    /// to land at the club.
+    pub fn slope(t: &Terrain, air: &mut Air, hang: bool) -> Course {
+        let az = AIRFIELD.1 * SIZE;
+        let ring_r = if hang { 20.0 } else { 17.0 };
+        let step = if hang { 300.0 } else { 230.0 };
+        // the launch: a gentle grassy slope facing the wind, about 1200 m up
+        let mut launch: Option<(Vec3, f64)> = None;
+        let mut z = az + 1500.0;
+        while z < az + 5000.0 && launch.is_none() {
+            let crest = terrain::range_line(z / SIZE) * SIZE;
+            let mut x = crest;
+            while x < crest + 4000.0 {
+                let h = t.height(x, z);
+                if (1150.0..1300.0).contains(&h) {
+                    let (gx, gz) = t.gradient(x, z);
+                    let steep = (gx * gx + gz * gz).sqrt();
+                    // open ahead: the ground falls away to the east and
+                    // nothing beside rises over the launch (not in a gully)
+                    let open = (1..=12).all(|k| t.height(x + 50.0 * k as f64, z) < h - 12.0 * k as f64)
+                        && (1..=8).all(|k| {
+                            let d = 40.0 * k as f64;
+                            t.height(x + d * 0.5, z + d) < h + 10.0 && t.height(x + d * 0.5, z - d) < h + 10.0
+                        });
+                    if open && -gx > 0.22 && (0.25..0.65).contains(&steep) && gz.abs() < 0.25 {
+                        let (w, _) = air.lift(t, Vec3::new(x + 40.0, h + 40.0, z), 0.0);
+                        if w > 0.8 {
+                            launch = Some((Vec3::new(x + 12.0, h + 9.0, z), w));
+                            break;
+                        }
+                    }
+                }
+                x += 20.0;
+            }
+            z += 120.0;
+        }
+        let (lp, _) = launch.unwrap_or((Vec3::new(terrain::range_line(az / SIZE) * SIZE + 2000.0, 1250.0, az + 2000.0), 0.0));
+        let start = (lp, PI / 2.0);
+        let mut rings = Vec::new();
+
+        // along the face, turning south, each ring where a craft flown at
+        // trim gets to, picked where the wind rises best
+        let craft = if hang { Craft::HangGlider } else { Craft::Paraglider };
+        let mut sim = Glider::new(craft, lp, PI / 2.0);
+        let mut sim_time = 0.0;
+        let mut pos = lp + Vec3::new(60.0, 0.0, 0.0);
+        let mut heading = PI * 0.75;
+        for i in 0..8 {
+            let mut best: Option<(Vec3, f64, f64, Glider, f64)> = None;
+            for da in -6i32..=6 {
+                let hdg = heading + da as f64 * 10f64.to_radians();
+                if (hdg - PI).abs() > 75f64.to_radians() {
+                    continue;
+                }
+                for k in [0.8, 1.0, 1.2] {
+                    let (x, z) = (pos.x + hdg.sin() * step * k, pos.z + hdg.cos() * step * k);
+                    let Some((g, time, low)) = Self::fly_to(&sim, sim_time, x, z, 12.0, air, t) else { continue };
+                    // a little under where it got to, for a player's wander
+                    let c = Vec3::new(x, g.pos.y - 8.0, z);
+                    let agl = c.y - t.height(c.x, c.z);
+                    if !(50.0..300.0).contains(&agl) || low < 30.0 {
+                        continue;
+                    }
+                    let (w, _) = air.lift(t, c, time);
+                    let score = w - 0.02 * da.abs() as f64;
+                    if best.as_ref().map_or(true, |b| score > b.1) {
+                        best = Some((c, score, hdg, g, time));
+                    }
+                }
+            }
+            let Some((c, score, hdg, g, time)) = best else { break };
+            if score < 0.5 && i >= 3 {
+                break;
+            }
+            rings.push(Ring { c, n: heading_vec(hdg), r: ring_r, leg: 0 });
+            pos = c;
+            heading = hdg;
+            sim = g;
+            sim_time = time;
+        }
+
+        // a thermal out over the valley, and a tight spiral up it
+        let last = rings.last().map_or(Ring { c: pos, n: heading_vec(PI), r: ring_r, leg: 0 }, |r| *r);
+        let tx = last.c.x + 900.0;
+        let tz = last.c.z - 300.0;
+        let tg = t.height(tx, tz);
+        air.add(Thermal { x: tx, z: tz, r: 190.0, s: 5.2, ground: tg, phase: PI * 0.5 });
+        let th = *air.thermals.last().unwrap();
+        // the thermal's air reaches back over the face: fly the ridge rings
+        // again in the finished air and set their heights from that
+        let mut sim = Glider::new(craft, lp, PI / 2.0);
+        let mut sim_time = 0.0;
+        for r in rings.iter_mut() {
+            if let Some((g, time, _)) = Self::fly_to(&sim, sim_time, r.c.x, r.c.z, 12.0, air, t) {
+                r.c.y = g.pos.y - 8.0;
+                sim = g;
+                sim_time = time;
+            }
+        }
+        let (cx, cz) = air.core_at(&th, sim.pos.y - 50.0);
+        let lead = Vec3::new(0.5 * (sim.pos.x + cx), 0.0, 0.5 * (sim.pos.z + cz));
+        if let Some((g, time, _)) = Self::fly_to(&sim, sim_time, lead.x, lead.z, 12.0, air, t) {
+            sim = g;
+            sim_time = time;
+        }
+        // facing the way it is flown, from the last ring
+        rings.push(Ring { c: Vec3::new(lead.x, sim.pos.y - 8.0, lead.z), n: Vec3::new(wrap_delta(last.c.x, lead.x), 0.0, wrap_delta(last.c.z, lead.z)).normalize(), r: ring_r, leg: 1 });
+        // round the core at this radius, a ring every 40 degrees, each as
+        // high as the craft has climbed by then
+        let radius = if hang { 50.0 } else { 40.0 };
+        let psi0 = (cx - lead.x).atan2(cz - lead.z) - PI / 2.0;
+        // until there is height for the glide home, with some to spare
+        let ax = AIRFIELD.0 * SIZE;
+        let home = Vec3::new(ax, 0.0, az + STRIP.1 - 60.0);
+        let glide_home = if hang { 9.0 } else { 6.5 };
+        for k in 0..160 {
+            // (checked by flying the glide home from here)
+            if k >= 8 && k % 2 == 0 && sim.pos.y > AIRFIELD_H + 100.0 + hdist(sim.pos, home) / glide_home {
+                let pre = Vec3::new(home.x, 0.0, home.z + 500.0);
+                if Self::fly_to(&sim, sim_time, pre.x, pre.z, 30.0, air, t).is_some_and(|(g, _, _)| g.pos.y > AIRFIELD_H + 130.0) {
+                    break;
+                }
+            }
+            let (cx, cz) = air.core_at(&th, sim.pos.y);
+            let psi = psi0 + k as f64 * 40f64.to_radians();
+            let right = Vec3::new(psi.cos(), 0.0, -psi.sin());
+            let c = Vec3::new(cx, 0.0, cz) - right * radius;
+            if let Some((g, time, _)) = Self::fly_to(&sim, sim_time, c.x, c.z, 5.0, air, t) {
+                sim = g;
+                sim_time = time;
+            }
+            // facing along the chord from the ring before: the way it is flown
+            let prev = rings.last().map_or(c, |r: &Ring| r.c);
+            let n = Vec3::new(wrap_delta(prev.x, c.x), 0.0, wrap_delta(prev.z, c.z));
+            let n = if n.mag() > 1.0 { n.normalize() } else { heading_vec(psi) };
+            rings.push(Ring { c: Vec3::new(c.x, sim.pos.y - 6.0, c.z), n, r: ring_r + 14.0, leg: 1 });
+        }
+        let top = *rings.last().unwrap();
+
+        // home to the club's strip, landing to the south, each ring where
+        // the craft gets to
+        let thr = Vec3::new(ax, AIRFIELD_H + 25.0, az + STRIP.1 - 60.0);
+        let pre = Vec3::new(thr.x, 0.0, thr.z + 500.0);
+        let n = ((hdist(top.c, pre) / 600.0).ceil() as usize).max(2);
+        let d = Vec3::new(wrap_delta(top.c.x, pre.x), 0.0, wrap_delta(top.c.z, pre.z)).normalize();
+        for i in 1..=n {
+            let f = i as f64 / n as f64;
+            let c = top.c + Vec3::new(wrap_delta(top.c.x, pre.x), 0.0, wrap_delta(top.c.z, pre.z)) * f;
+            if let Some((g, time, _)) = Self::fly_to(&sim, sim_time, c.x, c.z, 20.0, air, t) {
+                sim = g;
+                sim_time = time;
+            }
+            let n = if i == n { heading_vec(PI) } else { d };
+            rings.push(Ring { c: Vec3::new(c.x, sim.pos.y - 10.0, c.z), n, r: ring_r, leg: 2 });
+        }
+        rings.push(Ring { c: thr, n: heading_vec(PI), r: ring_r, leg: 2 });
+        log::debug!("slope course ({}): launch at {:.0} m, {} rings, final glide {:.0} m from {:.0} m", if hang { "hang glider" } else { "paraglider" }, lp.y, rings.len(), hdist(top.c, thr), top.c.y);
+        let legs = vec!["Off the hill! Along the face: the wind rises up it.", "A thermal: circle up tight with the rings.", "Home to the club's strip, then land."];
+        Course { start, rings, next: 0, missed: 0, legs }
     }
 
     pub fn done(&self) -> bool {

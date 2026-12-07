@@ -46,9 +46,10 @@ pub fn wrap_delta(a: f64, b: f64) -> f64 {
 }
 
 impl Air {
-    pub fn new(t: &Terrain, sun: Vec3) -> Air {
-        // from the east, so it climbs the main range's valley face
-        let wind = Vec3::new(-6.5, 0.0, 1.5);
+    /// The day's air, with a wind of this many m/s from the east (so it
+    /// climbs the main range's valley face).
+    pub fn new(t: &Terrain, sun: Vec3, wind_speed: f64) -> Air {
+        let wind = Vec3::new(-6.5, 0.0, 1.5).normalize() * wind_speed;
         let mut thermals = Vec::new();
         let mut k = 0i64;
         while thermals.len() < 260 && k < 20000 {

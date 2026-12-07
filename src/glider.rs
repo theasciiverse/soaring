@@ -1,24 +1,60 @@
-//! The glider. Arcade controls over honest physics: the sink rate comes
-//! from a sailplane's polar (minimum sink 0.55 m/s at 76 km/h, best glide
-//! about 1:43 at 108 km/h), banking costs height, speed and height trade
-//! through total energy, and too slow for the bank stalls it.
+//! The flyer: a sailplane, a wingsuit, or the wingsuit's canopy. Arcade
+//! controls over honest physics: the sink rate comes from each craft's
+//! polar, banking costs height, speed and height trade through total
+//! energy, and too slow for the bank stalls it.
 
 use crate::air::Air;
 use crate::math::Vec3;
 use crate::terrain::{self, Terrain, SIZE, WATER};
 
 pub const G: f64 = 9.81;
-/// Polar: sink = A v^3 + B n^2 / v (parasitic and induced drag), with the
-/// minimum sink 0.55 m/s at 21 m/s.
-const A: f64 = 1.4847e-5;
-const B: f64 = 8.662;
-/// Stall speed level, m/s.
-const V_STALL: f64 = 17.5;
-const V_MAX: f64 = 70.0;
-/// Speed the glider is trimmed to at the start.
-pub const V_TRIM: f64 = 24.0;
-const MAX_BANK: f64 = 60.0 * std::f64::consts::PI / 180.0;
-const ROLL_RATE: f64 = 50.0 * std::f64::consts::PI / 180.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Craft {
+    Sailplane,
+    HangGlider,
+    Paraglider,
+    Wingsuit,
+    Canopy,
+}
+
+/// A craft's figures. Polar: sink = a v^3 + b n^2 / v (parasitic and
+/// induced drag); its minimum sink s at speed v comes from a = s / (4 v^3)
+/// and b = 3 a v^4.
+pub struct Spec {
+    a: f64,
+    b: f64,
+    v_stall: f64,
+    v_max: f64,
+    pub v_trim: f64,
+    max_bank: f64,
+    roll_rate: f64,
+    /// How fast the pitch keys change the speed to fly, m/s per second.
+    pitch_rate: f64,
+    /// How fast the speed follows, m/s per second.
+    accel: f64,
+}
+
+impl Craft {
+    pub fn spec(self) -> Spec {
+        let deg = std::f64::consts::PI / 180.0;
+        match self {
+            // minimum sink 0.55 m/s at 76 km/h, best glide about 1:43 at 108 km/h
+            Craft::Sailplane => Spec { a: 1.4847e-5, b: 8.662, v_stall: 17.5, v_max: 70.0, v_trim: 24.0, max_bank: 60.0 * deg, roll_rate: 50.0 * deg, pitch_rate: 14.0, accel: 4.0 },
+            // a flex wing: minimum sink about 0.9 m/s at 36 km/h, best glide
+            // about 13:1 at 45 km/h, 100 km/h at most
+            Craft::HangGlider => Spec { a: 2.25e-4, b: 6.75, v_stall: 8.5, v_max: 28.0, v_trim: 11.5, max_bank: 55.0 * deg, roll_rate: 40.0 * deg, pitch_rate: 8.0, accel: 3.0 },
+            // minimum sink about 1.05 m/s at 34 km/h, trim 38 km/h, best glide
+            // about 10:1, 56 km/h on the speed bar
+            Craft::Paraglider => Spec { a: 3.06e-4, b: 7.48, v_stall: 7.0, v_max: 15.5, v_trim: 10.5, max_bank: 50.0 * deg, roll_rate: 45.0 * deg, pitch_rate: 5.0, accel: 2.0 },
+            // minimum sink about 14 m/s at 144 km/h, best glide about 3.3:1
+            // near 180 km/h, as a big competition suit
+            Craft::Wingsuit => Spec { a: 5.47e-5, b: 420.0, v_stall: 30.0, v_max: 85.0, v_trim: 46.0, max_bank: 70.0 * deg, roll_rate: 110.0 * deg, pitch_rate: 22.0, accel: 9.0 },
+            // a ram-air canopy: about 40 km/h forward, 4.5 m/s down
+            Craft::Canopy => Spec { a: 0.0, b: 0.0, v_stall: 0.0, v_max: 12.0, v_trim: 11.0, max_bank: 35.0 * deg, roll_rate: 60.0 * deg, pitch_rate: 0.0, accel: 3.0 },
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State {
@@ -38,7 +74,9 @@ pub struct Controls {
     pub brakes: bool,
 }
 
+#[derive(Clone)]
 pub struct Glider {
+    pub craft: Craft,
     pub pos: Vec3,
     /// Heading, radians, 0 north (+z), growing to the east.
     pub yaw: f64,
@@ -49,8 +87,13 @@ pub struct Glider {
     /// Climb rate of the air plus the glider's own sink: what a total
     /// energy variometer shows.
     pub vario: f64,
-    /// Flight path angle (for the view), radians.
+    /// Flight path angle, radians, smoothed.
     pub gamma: f64,
+    /// Where the nose points above the horizon, radians: the flight path
+    /// plus the angle of attack, which grows as the speed falls. The view
+    /// and the model follow it, so pushing over shows the ground and
+    /// pulling up shows the sky.
+    pub pitch: f64,
     pub stalled: bool,
     pub state: State,
     /// Ground track speed, m/s.
@@ -63,21 +106,44 @@ pub struct Glider {
 }
 
 impl Glider {
-    pub fn new(pos: Vec3, yaw: f64) -> Glider {
-        Glider { pos, yaw, bank: 0.0, v: V_TRIM, target_v: V_TRIM, vario: 0.0, gamma: 0.0, stalled: false, state: State::Flying, ground_speed: V_TRIM, distance: 0.0, shake: 0.0, brakes: false }
+    pub fn new(craft: Craft, pos: Vec3, yaw: f64) -> Glider {
+        let v = craft.spec().v_trim;
+        // a wingsuit exit starts slow and dives for speed
+        let (v, target_v) = if craft == Craft::Wingsuit { (32.0, 58.0) } else { (v, v) };
+        Glider { craft, pos, yaw, bank: 0.0, v, target_v, vario: 0.0, gamma: 0.0, pitch: 0.0, stalled: false, state: State::Flying, ground_speed: v, distance: 0.0, shake: 0.0, brakes: false }
     }
 
     pub fn forward(&self) -> Vec3 {
         Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos())
     }
 
-    pub fn sink(v: f64, bank: f64) -> f64 {
-        let n = 1.0 / bank.cos().max(0.2);
-        A * v * v * v + B * n * n / v
+    /// Where the nose points, pitch included.
+    pub fn nose(&self) -> Vec3 {
+        Vec3::new(self.yaw.sin() * self.pitch.cos(), self.pitch.sin(), self.yaw.cos() * self.pitch.cos())
     }
 
-    pub fn stall_speed(bank: f64) -> f64 {
-        V_STALL * (1.0 / bank.cos().max(0.2)).sqrt()
+    pub fn sink(&self, v: f64, bank: f64) -> f64 {
+        if self.craft == Craft::Canopy {
+            return 4.5 / bank.cos().max(0.3);
+        }
+        let s = self.craft.spec();
+        let n = 1.0 / bank.cos().max(0.2);
+        s.a * v * v * v + s.b * n * n / v
+    }
+
+    pub fn stall_speed(&self, bank: f64) -> f64 {
+        self.craft.spec().v_stall * (1.0 / bank.cos().max(0.2)).sqrt()
+    }
+
+    /// Open the parachute (the wingsuit only).
+    pub fn deploy(&mut self) -> bool {
+        if self.craft != Craft::Wingsuit || self.state != State::Flying {
+            return false;
+        }
+        self.craft = Craft::Canopy;
+        self.target_v = 11.0;
+        self.bank = 0.0;
+        true
     }
 
     pub fn update(&mut self, dt: f64, c: &Controls, air: &Air, t: &Terrain, time: f64) {
@@ -96,35 +162,37 @@ impl Glider {
             State::Crashed(_) => return,
         }
 
+        let spec = self.craft.spec();
         // roll
         if c.roll != 0.0 {
-            self.bank = (self.bank + c.roll * ROLL_RATE * dt).clamp(-MAX_BANK, MAX_BANK);
-        } else if c.auto_level {
-            self.bank *= (-dt * 1.4).exp();
+            self.bank = (self.bank + c.roll * spec.roll_rate * dt).clamp(-spec.max_bank, spec.max_bank);
+        } else if c.auto_level || self.craft != Craft::Sailplane {
+            self.bank *= (-dt * if self.craft == Craft::Sailplane { 1.4 } else { 3.0 }).exp();
         }
 
         // pitch sets the speed to fly; speed and height trade on the way
-        if c.pitch != 0.0 {
-            self.target_v = (self.target_v + c.pitch * 14.0 * dt).clamp(V_STALL * 0.85, V_MAX);
+        if c.pitch != 0.0 && spec.pitch_rate > 0.0 {
+            self.target_v = (self.target_v + c.pitch * spec.pitch_rate * dt).clamp(spec.v_stall * 0.85, spec.v_max);
         }
-        let stall = Self::stall_speed(self.bank);
+        let stall = self.stall_speed(self.bank);
         self.stalled = self.v < stall;
         if self.stalled {
             // the nose drops and the wing unloads: speed comes back
             self.target_v = self.target_v.max(stall * 1.25);
             self.bank *= (-dt * 0.8).exp();
         }
-        let dv = (self.target_v - self.v).clamp(-4.0 * dt, 4.0 * dt);
+        let dv = (self.target_v - self.v).clamp(-spec.accel * dt, spec.accel * dt);
         let v0 = self.v;
         self.v += dv;
-        let energy_dh = -(v0 + 0.5 * dv) * dv / G;
+        // a canopy opening brakes hard, without climbing
+        let energy_dh = if self.craft == Craft::Canopy { 0.0 } else { -(v0 + 0.5 * dv) * dv / G };
 
         let (w, rough) = air.lift(t, self.pos, time);
-        let mut sink = Self::sink(self.v, self.bank);
+        let mut sink = self.sink(self.v, self.bank);
         if self.stalled {
             sink += 3.5;
         }
-        if c.brakes {
+        if c.brakes && self.craft == Craft::Sailplane {
             sink += 2.6 + 0.04 * self.v;
         }
         self.brakes = c.brakes;
@@ -144,7 +212,16 @@ impl Glider {
         self.ground_speed = ground.mag();
         self.distance += self.ground_speed * dt;
         let dy = climb * dt + energy_dh;
-        self.gamma = (dy / dt.max(1e-6)).atan2(self.v);
+        let gamma = (dy / dt.max(1e-6)).atan2(self.v);
+        self.gamma += (gamma - self.gamma) * (1.0 - (-dt * 5.0).exp());
+        let alpha_trim: f64 = match self.craft {
+            Craft::Sailplane => 4.0,
+            Craft::HangGlider => 6.0,
+            Craft::Wingsuit => 10.0,
+            Craft::Paraglider | Craft::Canopy => 0.0,
+        };
+        let alpha = (alpha_trim.to_radians() * (spec.v_trim / self.v.max(5.0)).powi(2)).min(0.4);
+        self.pitch = self.gamma + alpha;
         self.pos = Vec3::new((self.pos.x + ground.x * dt).rem_euclid(SIZE), self.pos.y + dy, (self.pos.z + ground.z * dt).rem_euclid(SIZE));
 
         // the ground
@@ -157,7 +234,13 @@ impl Glider {
             }
             let n = t.normal(self.pos.x, self.pos.z);
             let sink_now = -(climb + energy_dh / dt.max(1e-6));
-            if sink_now > 4.2 || self.v > 38.0 {
+            if self.craft == Craft::Wingsuit {
+                self.state = State::Crashed("Too close: the mountain won.");
+            } else if self.craft == Craft::Paraglider || self.craft == Craft::HangGlider {
+                self.state = if sink_now > 3.0 { State::Crashed("Too hard: flare before the ground.") } else if n.y < 0.75 { State::Crashed("Down on a slope too steep to stand on.") } else { State::Landed };
+            } else if self.craft == Craft::Canopy {
+                self.state = if n.y < 0.8 { State::Crashed("Down on a slope too steep to stand on.") } else { State::Landed };
+            } else if sink_now > 4.2 || self.v > 38.0 {
                 self.state = State::Crashed("Too hard: that was not a landing.");
             } else if n.y < 0.94 {
                 self.state = State::Crashed("Too steep a slope to land on.");

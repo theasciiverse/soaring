@@ -39,6 +39,7 @@ Gliding over a mountain valley: no engine, only height and the air.
       --cockpit         start in the cockpit view
       --fly SECS,ROLL,PITCH
                         (with --shot) fly that long first, controls -1..1
+  -c, --craft NAME      sailplane, hang, para or wingsuit (1 to 4)
   -h, --help            this text
   -V, --version         the version
 ";
@@ -55,6 +56,7 @@ fn main() -> io::Result<()> {
     let mut bench = false;
     let mut shot: Option<String> = None;
     let mut cockpit = false;
+    let mut craft = glider::Craft::Sailplane;
     let mut fly: Vec<f64> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -80,6 +82,18 @@ fn main() -> io::Result<()> {
             "--bench" => bench = true,
             "--shot" => shot = args.next(),
             "--cockpit" => cockpit = true,
+            "-c" | "--craft" => {
+                craft = match args.next().as_deref() {
+                    Some("sailplane") | Some("1") => glider::Craft::Sailplane,
+                    Some("hang") | Some("hangglider") | Some("2") => glider::Craft::HangGlider,
+                    Some("para") | Some("paraglider") | Some("3") => glider::Craft::Paraglider,
+                    Some("wingsuit") | Some("4") => glider::Craft::Wingsuit,
+                    other => {
+                        eprintln!("soaring: unknown craft {other:?}\n\n{USAGE}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--fly" => fly = args.next().unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect(),
             s => {
                 eprintln!("soaring: unknown option {s}\n\n{USAGE}");
@@ -92,6 +106,9 @@ fn main() -> io::Result<()> {
     }
     if let Some(path) = shot {
         let mut app = App::new(blitter, false);
+        if craft != glider::Craft::Sailplane {
+            app.start(craft);
+        }
         if cockpit {
             app.view = app::View::Cockpit;
         }
@@ -101,6 +118,8 @@ fn main() -> io::Result<()> {
             }
         }
         app.settle_camera();
+        let g = &app.glider;
+        eprintln!("v {:.1} m/s, flight path {:.1} deg, nose {:.1} deg, agl {:.0} m", g.v, g.gamma.to_degrees(), g.pitch.to_degrees(), g.agl(&app.terrain));
         return app.screenshot(&path, 640, 360);
     }
 
@@ -124,6 +143,9 @@ fn main() -> io::Result<()> {
         f.buffer_mut().set_string(a.x + a.width.saturating_sub(s.len() as u16) / 2, a.y + a.height / 2, s, Style::default().fg(Color::Rgb(200, 220, 240)));
     })?;
     let mut app = App::new(blitter, releases);
+    if craft != glider::Craft::Sailplane {
+        app.start(craft);
+    }
     if cockpit {
         app.view = app::View::Cockpit;
     }
@@ -197,7 +219,7 @@ mod tests {
     fn clouds_exist() {
         let t = crate::terrain::Terrain::generate();
         let sun = crate::math::Vec3::new(-0.42, 0.62, 0.66).normalize();
-        let air = crate::air::Air::new(&t, sun);
+        let air = crate::air::Air::new(&t, sun, 6.7);
         assert!(air.thermals.len() > 200, "thermals {}", air.thermals.len());
         let mut hits = 0;
         let mut maxc: f64 = 0.0;
@@ -214,75 +236,155 @@ mod tests {
 #[cfg(test)]
 mod fly_course {
     use crate::air::wrap_delta;
-    use crate::glider::{Controls, State};
+    use crate::glider::{Controls, Craft, State};
+    use std::f64::consts::{PI, TAU};
 
-    /// Steer for each ring in turn, as a player would, and report how far
-    /// the course gets.
-    #[test]
-    fn autopilot() {
+    fn wrap_pi(a: f64) -> f64 {
+        (a + PI).rem_euclid(TAU) - PI
+    }
+
+    /// Steer for each ring in turn, as a pilot would, and return (rings
+    /// flown, rings missed, touched down on the strip, final state).
+    fn fly(craft: Craft) -> (usize, usize, usize, Option<bool>, State) {
         let mut app = crate::app::App::new(crate::blit::Blitter::Half, false);
+        app.start(craft);
+        // speeds: circling, cruising, diving to lose height
+        let (circle, cruise, fast) = match craft {
+            Craft::Sailplane => (22.0, 23.0, 34.0),
+            Craft::HangGlider => (11.5, 12.5, 18.0),
+            Craft::Paraglider => (10.0, 10.5, 13.5),
+            _ => (44.0, 46.0, 60.0),
+        };
         let dt = 1.0 / 60.0;
         let mut t: f64 = 0.0;
+        let mut touchdown = None;
         let mut last_ring = 0;
-        let mut touchdown_on_strip = None;
-        while t < 1500.0 && app.glider.state == State::Flying {
+        while t < 1800.0 && matches!(app.glider.state, State::Flying) {
             let g = &app.glider;
-            let (roll, pitch, brakes) = if let Some(r) = app.course.rings.get(app.course.next) {
-                // aim at a point before the ring along its direction, then
-                // at the ring itself
+            // a wingsuit cannot turn back for a ring: aim at the first one ahead
+            let mut aim_i = app.course.next;
+            if craft == Craft::Wingsuit {
+                while let Some(r) = app.course.rings.get(aim_i) {
+                    let ahead = wrap_delta(g.pos.x, r.c.x) * g.yaw.sin() + wrap_delta(g.pos.z, r.c.z) * g.yaw.cos();
+                    if ahead > 0.0 || aim_i >= app.course.next + 2 {
+                        break;
+                    }
+                    aim_i += 1;
+                }
+            }
+            let (roll, pitch, brakes) = if let Some(r) = app.course.rings.get(aim_i) {
                 let to_ring = (wrap_delta(g.pos.x, r.c.x).powi(2) + wrap_delta(g.pos.z, r.c.z).powi(2)).sqrt();
-                // past the ring's plane without going through: come round
                 let rel = crate::math::Vec3::new(wrap_delta(r.c.x, g.pos.x), 0.0, wrap_delta(r.c.z, g.pos.z));
-                let past = r.leg != 2 && to_ring < 250.0 && rel.dot(r.n) > 15.0;
-                let aim = if past { r.c - r.n * 300.0 } else if to_ring < 140.0 { r.c } else { r.c - r.n * 70.0 };
+                let circling = r.leg == app.course.legs.len() - 3 + 1 && craft != Craft::Wingsuit && craft != Craft::Sailplane || (craft == Craft::Sailplane && r.leg == 2);
+                let past = !circling && to_ring < 250.0 && rel.dot(r.n) > 15.0;
+                let lead = if craft == Craft::Wingsuit { 120.0 } else { 70.0 };
+                // lead the turn: close to a ring, aim between it and the next
+                let next = app.course.rings.get(aim_i + 1).map_or(r.c, |q| q.c);
+                let aim = if craft == Craft::Wingsuit { if to_ring < 60.0 { r.c + (next - r.c) * ((60.0 - to_ring) / 60.0 * 0.25) } else { r.c } } else if past { r.c - r.n * 300.0 } else if to_ring < 140.0 { r.c } else { r.c - r.n * lead };
                 let dx = wrap_delta(g.pos.x, aim.x);
                 let dz = wrap_delta(g.pos.z, aim.z);
-                let mut err = dx.atan2(dz) - g.yaw;
-                err = (err + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-                let want_bank = (err * 1.6).clamp(-0.75, 0.75);
+                let err = wrap_pi(dx.atan2(dz) - g.yaw);
+                // above the ring in a climb: push out of the core, fast, as a pilot would
+                let high = circling && craft != Craft::Sailplane && r.c.y - g.pos.y < -8.0;
+                let lim = if high && to_ring > 30.0 { 0.35 } else { 0.75 };
+                let want_bank = (err * if craft == Craft::Wingsuit { 3.0 } else { 1.6 }).clamp(-lim, lim);
                 let roll = ((want_bank - g.bank) * 4.0).clamp(-1.0, 1.0);
                 let dist = (dx * dx + dz * dz).sqrt().max(1.0);
-                let dh = r.c.y - g.pos.y;
-                // steer the glide: brakes and speed when high, slow when low
-                let slope = dh / dist;
-                // circle slowly in the thermal, as a pilot does
-                let want_v = if r.leg == 2 { 22.0 } else if slope < -0.08 { 34.0 } else if slope > -0.03 { 21.5 } else { 26.0 };
-                (roll, ((want_v - g.v) * 0.5).clamp(-1.0, 1.0), slope < -0.09 && dh < -15.0)
+                let slope = (r.c.y - g.pos.y) / dist;
+                let glide = match craft { Craft::Sailplane => 0.045, Craft::HangGlider => 0.09, Craft::Paraglider => 0.11, _ => 0.33 };
+                let ridge = r.leg == 0 && matches!(craft, Craft::HangGlider | Craft::Paraglider);
+                let want_v = if craft == Craft::Wingsuit { 58.0 } else if high { fast } else if ridge { craft.spec().v_trim } else if circling { circle } else if slope < -glide * 1.6 { fast } else if slope > -glide * 0.7 { circle } else { cruise };
+                (roll, ((want_v - g.v) * 0.5).clamp(-1.0, 1.0), craft == Craft::Sailplane && slope < -0.09 && r.c.y - g.pos.y < -15.0)
             } else {
-                let lowish = g.agl(&app.terrain) < 60.0;
-                // down the strip's centre line, toward its far end
+                if craft == Craft::Wingsuit {
+                    app.glider.deploy();
+                }
+                let g = &app.glider;
                 let ax = crate::terrain::AIRFIELD.0 * crate::terrain::SIZE;
                 let az = crate::terrain::AIRFIELD.1 * crate::terrain::SIZE - crate::terrain::STRIP.1;
-                let mut err = wrap_delta(g.pos.x, ax).atan2(wrap_delta(g.pos.z, az)) - g.yaw;
-                err = (err + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+                // (the canopy flies on straight: the club is beyond the lake)
+                let err = if g.craft == Craft::Canopy { 0.0 } else { wrap_pi(wrap_delta(g.pos.x, ax).atan2(wrap_delta(g.pos.z, az)) - g.yaw) };
                 let want_bank = (err * 1.2).clamp(-0.3, 0.3);
-                (((want_bank - g.bank) * 4.0).clamp(-1.0, 1.0), ((if lowish { 22.0 } else { 26.0 } - g.v) * 0.5).clamp(-1.0, 1.0), g.agl(&app.terrain) > 30.0)
+                let lowish = g.agl(&app.terrain) < 60.0;
+                (((want_bank - g.bank) * 4.0).clamp(-1.0, 1.0), ((if lowish { circle } else { cruise } - g.v) * 0.5).clamp(-1.0, 1.0), craft == Craft::Sailplane && g.agl(&app.terrain) > 30.0)
             };
             let c = Controls { roll: if roll.abs() < 0.05 { 0.0 } else { roll }, pitch: if pitch.abs() < 0.05 { 0.0 } else { pitch }, auto_level: false, brakes };
             let p0 = app.glider.pos;
             app.glider.update(dt, &c, &app.air, &app.terrain, app.time);
             app.time += dt;
             app.course.check(p0, app.glider.pos);
-            if touchdown_on_strip.is_none() && app.glider.state != State::Flying {
-                touchdown_on_strip = Some(app.glider.on_airfield());
-                let g = &app.glider;
-                let ax = crate::terrain::AIRFIELD.0 * crate::terrain::SIZE;
-                let az = crate::terrain::AIRFIELD.1 * crate::terrain::SIZE;
-                println!("touchdown {:?} at {:+.0} m east, {:+.0} m north of the strip's middle, {:.0} km/h, heading {:.0}", g.state, wrap_delta(ax, g.pos.x), wrap_delta(az, g.pos.z), g.v * 3.6, g.yaw.to_degrees());
+            if touchdown.is_none() && app.glider.state != State::Flying {
+                touchdown = Some(app.glider.on_airfield());
             }
             if app.course.next != last_ring {
-                let r = &app.course.rings[app.course.next - 1];
-                println!("t={:6.1} ring {:2} leg {} alt {:5.0} agl {:4.0} v {:4.1} vario {:+.1}", t, app.course.next, r.leg, app.glider.pos.y, app.glider.agl(&app.terrain), app.glider.v * 3.6, app.glider.vario);
                 last_ring = app.course.next;
+                let g = &app.glider;
+                println!("{craft:?} t={t:6.1} ring {last_ring:2}/{} alt {:5.0} agl {:4.0} {:4.0} km/h", app.course.rings.len(), g.pos.y, g.agl(&app.terrain), g.v * 3.6);
             }
             t += dt;
         }
-        println!("missed {}", app.course.missed);
-        println!("end t={:.0} rings {}/{} state {:?} alt {:.0} agl {:.0}", t, app.course.next, app.course.rings.len(), app.glider.state, app.glider.pos.y, app.glider.agl(&app.terrain));
-        assert!(app.course.done(), "the course was not finished: {}/{} rings", app.course.next, app.course.rings.len());
-        assert!(app.course.missed <= 2, "{} rings missed", app.course.missed);
-        assert_eq!(app.glider.state, State::Landed);
-        assert_eq!(touchdown_on_strip, Some(true), "landed off the strip");
+        let g = &app.glider;
+        println!("{craft:?} end t={t:.0}: {}/{} rings, {} missed, state {:?}, on strip {:?}, agl {:.0}", app.course.next, app.course.rings.len(), app.course.missed, g.state, touchdown, g.agl(&app.terrain));
+        (app.course.next, app.course.rings.len(), app.course.missed, touchdown, g.state)
+    }
+
+    #[test]
+    fn sailplane() {
+        let (n, total, missed, strip, state) = fly(Craft::Sailplane);
+        assert_eq!(n, total, "course not finished");
+        assert!(missed <= 2, "{missed} missed");
+        assert_eq!(state, State::Landed);
+        assert_eq!(strip, Some(true), "landed off the strip");
+    }
+
+    #[test]
+    fn hang_glider() {
+        let (n, total, missed, _, state) = fly(Craft::HangGlider);
+        assert_eq!(n, total, "course not finished");
+        assert!(missed <= 3, "{missed} missed");
+        assert_eq!(state, State::Landed);
+    }
+
+    #[test]
+    fn paraglider() {
+        let (n, total, missed, _, state) = fly(Craft::Paraglider);
+        assert_eq!(n, total, "course not finished");
+        assert!(missed <= 3, "{missed} missed");
+        assert_eq!(state, State::Landed);
+    }
+
+    #[test]
+    fn wingsuit() {
+        let (n, total, missed, _, state) = fly(Craft::Wingsuit);
+        assert!(total >= 8, "a line of only {total} rings");
+        assert_eq!(n, total, "line not finished");
+        assert!(missed <= 2, "{missed} missed");
+        assert_eq!(state, State::Landed);
     }
 }
 
+#[cfg(test)]
+mod probe {
+    /// A hillshade map of the range round the club, for looking at.
+    #[test]
+    fn map() {
+        let Ok(path) = std::env::var("MAP") else { return };
+        let app = crate::app::App::new(crate::blit::Blitter::Half, false);
+        let t = &app.terrain;
+        let (x0, z0, w, h, m) = (5000.0, 4000.0, 600usize, 700usize, 12.0);
+        let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+        for j in 0..h {
+            for i in 0..w {
+                let (x, z) = (x0 + i as f64 * m, z0 + (h - 1 - j) as f64 * m);
+                let y = t.height(x, z);
+                let n = t.normal(x, z);
+                let l = (n.x * -0.6 + n.y * 0.6 + n.z * 0.5).max(0.0);
+                let band = if (y / 250.0).fract() < 0.04 { 0.6 } else { 1.0 };
+                let c = |a: f64| (a * l * band * 255.0).clamp(0.0, 255.0) as u8;
+                let (r, g, b) = if y < 431.0 { (0.2, 0.4, 0.8) } else if y < 1000.0 { (0.5, 0.8, 0.4) } else if y < 1900.0 { (0.8, 0.7, 0.5) } else { (1.0, 1.0, 1.0) };
+                out.extend([c(r), c(g), c(b)]);
+            }
+        }
+        std::fs::write(path, out).unwrap();
+    }
+}

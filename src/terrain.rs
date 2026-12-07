@@ -29,6 +29,63 @@ pub const STRIP: (f64, f64) = (45.0, 520.0);
 /// The lake: middle and radius as fractions of the tile.
 const LAKE: (f64, f64, f64) = (0.50, 0.37, 0.042);
 
+/// The wingsuit gorge: a canyon down the main range's east face, from its
+/// head at GORGE.0 (x, metres) on a line about GORGE.1 (z), its floor
+/// falling at a little steeper than a wingsuit's glide for GORGE_LEN metres.
+pub const GORGE: (f64, f64) = (8150.0, 6900.0);
+pub const GORGE_H: f64 = 2450.0;
+pub const GORGE_FALL: f64 = 1.0 / 3.1;
+pub const GORGE_LEN: f64 = 3300.0;
+
+/// The gorge's middle line at x: it winds.
+pub fn gorge_z(x: f64) -> f64 {
+    let s = x - GORGE.0;
+    GORGE.1 + 260.0 * (s / 700.0).sin() + 110.0 * (s / 310.0 + 1.0).sin()
+}
+
+/// The gorge floor's height at x.
+pub fn gorge_floor(x: f64) -> f64 {
+    GORGE_H - (x - GORGE.0) * GORGE_FALL
+}
+
+/// The gorge at (x, z): a spur off the range with a slot canyon down its
+/// spine. Gives the ground's new height from the old one: inside the rims
+/// the canyon's floor and walls, outside them the spur's flanks falling
+/// away to the old ground.
+fn gorge(x: f64, z: f64, h: f64) -> f64 {
+    let s = x - GORGE.0;
+    if !(-700.0..GORGE_LEN).contains(&s) {
+        return h;
+    }
+    let d = (z - gorge_z(x)).abs() * 0.92;
+    if d > 1500.0 {
+        return h;
+    }
+    let half = 40.0 + 18.0 * (s / 450.0).sin() + smooth(2200.0, GORGE_LEN, s) * 90.0;
+    let wall = 120.0 + 40.0 * (s / 830.0 + 2.0).sin() + smooth(2000.0, GORGE_LEN, s) * 150.0;
+    let rim = half + wall;
+    // (the summit above the head is flat-topped, the walls rise past it)
+    let top = (320.0 + 80.0 * (s / 1100.0).sin()) * smooth(-160.0, 0.0, s);
+    // past the canyon the whole spur falls away to the valley
+    // and above its head, a summit: the floor climbs a steep headwall
+    let floor = if s < 0.0 { GORGE_H + (-s * 3.0).min(260.0) } else { gorge_floor(x) - 900.0 * smooth(GORGE_LEN - 1100.0, GORGE_LEN, s) };
+    // a little rubble on the floor, ledges on the walls, and the flanks
+    // as rough as the range they come off
+    let rough = 6.0 * vnoise(x / 40.0, z / 40.0, 1 << 20, 97) + 30.0 * vnoise(x / 150.0, z / 90.0, 1 << 20, 98);
+    let flank = 160.0 * (ridged(x / SIZE, z / SIZE, 40, 5, 99) - 0.3) + 70.0 * (vnoise(x / 260.0, z / 200.0, 1 << 20, 96) - 0.5);
+    let target = if d < half {
+        floor + rough * 0.3
+    } else if d < rim {
+        floor + top * ((d - half) / wall).powf(1.5) + rough * smooth(half, rim, d)
+    } else {
+        floor + top + rough + flank * smooth(rim, rim + 200.0, d) - (top + 900.0) * smooth(rim, rim + 1100.0, d).powf(1.2)
+    };
+    // above the head only cut; at the foot it opens out to the valley
+    let open = smooth(GORGE_LEN, GORGE_LEN - 300.0, s) * smooth(-700.0, -450.0, s);
+    let new = if d < rim { target } else { h.max(target) };
+    h + (new - h) * open
+}
+
 /// Blocks of samples whose highest point lets a ray skip them.
 const B: usize = 32;
 const NB: usize = N / B;
@@ -135,6 +192,8 @@ fn shape(u: f64, v: f64) -> f64 {
     let hills = fbm(wu, wv, 6, 6, 37);
     let low = (1.0 - range) * (1.0 - range2);
     let mut h = 485.0 + 50.0 * (hills - 0.5) + range * (200.0 + 2900.0 * r * r) + range2 * (100.0 + 1500.0 * r2 * r2) + low * 900.0 * fbm(wu, wv, 5, 6, 41).powi(4);
+    // the wingsuit gorge
+    h = gorge(u * SIZE, v * SIZE, h);
     // the valley floor between the ranges stays broad and flat
     let floor = smooth(0.06, 0.0, pdist(u, 0.53) - 0.05);
     h = h * (1.0 - 0.7 * floor) + (480.0 + 25.0 * (hills - 0.5)) * 0.7 * floor;

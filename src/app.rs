@@ -12,8 +12,8 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::air::{wrap_delta, Air};
 use crate::blit::Blitter;
 use crate::camera::Camera;
-use crate::course::{self, Course};
-use crate::glider::{Controls, Glider, State};
+use crate::course::Course;
+use crate::glider::{Controls, Craft, Glider, State};
 use crate::math::Vec3;
 use crate::render::{Overlay, Renderer, Scene};
 use crate::terrain::Terrain;
@@ -64,10 +64,10 @@ impl App {
         info!("terrain generated in {:.0} ms, highest point {:.0} m", t0.elapsed().as_secs_f64() * 1000.0, terrain.max_h);
         // the sun in the north-west, for an afternoon in the southern hemisphere
         let sun = Vec3::new(-0.42, 0.62, 0.66).normalize();
-        let mut air = Air::new(&terrain, sun);
+        let mut air = Air::new(&terrain, sun, 6.7);
         let course = Course::home_valley(&terrain, &mut air);
-        let (pos, yaw) = course::start();
-        let glider = Glider::new(pos, yaw);
+        let (pos, yaw) = course.start;
+        let glider = Glider::new(Craft::Sailplane, pos, yaw);
         let mut app = App {
             terrain,
             air,
@@ -95,12 +95,38 @@ impl App {
         app
     }
 
+    /// The craft chosen: the one flying, or the wingsuit under its canopy.
+    pub fn chosen(&self) -> Craft {
+        if self.glider.craft == Craft::Canopy {
+            Craft::Wingsuit
+        } else {
+            self.glider.craft
+        }
+    }
+
     pub fn restart(&mut self) {
-        let mut air = Air::new(&self.terrain, self.sun);
-        self.course = Course::home_valley(&self.terrain, &mut air);
+        self.start(self.chosen());
+    }
+
+    /// A new flight in this craft.
+    pub fn start(&mut self, craft: Craft) {
+        // each craft flies its own day: the wind it would be flown in
+        let wind = match craft {
+            Craft::Sailplane => 6.7,
+            Craft::HangGlider => 4.5,
+            Craft::Paraglider => 3.5,
+            Craft::Wingsuit | Craft::Canopy => 2.0,
+        };
+        let mut air = Air::new(&self.terrain, self.sun, wind);
+        self.course = match craft {
+            Craft::Sailplane => Course::home_valley(&self.terrain, &mut air),
+            Craft::HangGlider => Course::slope(&self.terrain, &mut air, true),
+            Craft::Paraglider => Course::slope(&self.terrain, &mut air, false),
+            Craft::Wingsuit | Craft::Canopy => Course::wingsuit(&self.terrain, &air),
+        };
         self.air = air;
-        let (pos, yaw) = course::start();
-        self.glider = Glider::new(pos, yaw);
+        let (pos, yaw) = self.course.start;
+        self.glider = Glider::new(craft, pos, yaw);
         self.time = 0.0;
         self.course_start = 0.0;
         self.finished = None;
@@ -108,8 +134,27 @@ impl App {
         self.paused = false;
         self.held.clear();
         self.renderer = Renderer::new(self.renderer.blitter);
-        info!("restart");
-        self.say("Off tow again. Fly through the gold ring.", 5.0);
+        self.settle_camera();
+        info!("start {craft:?}");
+        let s = match craft {
+            Craft::Sailplane => "Sailplane: off tow at 850 m over the club. Fly through the gold ring.",
+            Craft::HangGlider => "Hang glider: off the hill into the wind, then along the face.",
+            Craft::Paraglider => "Paraglider: off the hill into the wind, then along the face.",
+            Craft::Wingsuit | Craft::Canopy => "Wingsuit: exit! Dive for speed, follow the rings, pull with p.",
+        };
+        self.say(s, 6.0);
+    }
+
+    /// Chase camera offset for the craft: behind and a little above.
+    fn chase_offset(&self) -> Vec3 {
+        let (back, up) = match self.glider.craft {
+            Craft::Sailplane => (19.0, 4.5),
+            Craft::HangGlider => (14.0, 5.0),
+            Craft::Paraglider => (13.0, 2.0),
+            Craft::Wingsuit => (7.0, 1.6),
+            Craft::Canopy => (12.0, 2.0),
+        };
+        self.glider.nose() * -back + Vec3::new(0.0, up, 0.0)
     }
 
     fn say(&mut self, s: &str, secs: f64) {
@@ -189,6 +234,16 @@ impl App {
                 self.say(s, 3.0);
             }
             KeyCode::Char('r') => self.restart(),
+            KeyCode::Char('1') => self.start(Craft::Sailplane),
+            KeyCode::Char('2') => self.start(Craft::HangGlider),
+            KeyCode::Char('3') => self.start(Craft::Paraglider),
+            KeyCode::Char('4') => self.start(Craft::Wingsuit),
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                if self.glider.deploy() {
+                    info!("canopy open");
+                    self.say("Canopy open. Steer for a flat spot and land.", 5.0);
+                }
+            }
             _ => {}
         }
     }
@@ -244,15 +299,14 @@ impl App {
             }
         }
         // the chase camera swings behind, a little late
-        let f = self.glider.forward();
-        let target = f * -19.0 + Vec3::new(0.0, 4.5, 0.0);
-        let k = 1.0 - (-dt * 2.5).exp();
+        let target = self.chase_offset();
+        let k = 1.0 - (-dt * if self.glider.craft == Craft::Wingsuit { 5.0 } else { 2.5 }).exp();
         self.cam_offset = self.cam_offset + (target - self.cam_offset) * k;
     }
 
     /// Put the chase camera straight behind, as after a steady stretch.
     pub fn settle_camera(&mut self) {
-        self.cam_offset = self.glider.forward() * -19.0 + Vec3::new(0.0, 4.5, 0.0);
+        self.cam_offset = self.chase_offset();
     }
 
     pub fn camera(&self) -> Camera {
@@ -266,13 +320,16 @@ impl App {
                 if pos.y < ground + 3.0 {
                     pos.y = ground + 3.0;
                 }
-                let look = g.pos + f * 22.0 + Vec3::new(0.0, 1.0 + shake, 0.0);
+                // look past the craft along its nose, so pitch shows
+                let look = g.pos + g.nose() * 22.0 + Vec3::new(0.0, 1.0 + shake, 0.0);
                 let dir = Vec3::new(wrap_delta(pos.x, look.x), look.y - pos.y, wrap_delta(pos.z, look.z));
-                Camera::new(pos, dir, g.bank * 0.55, 62.0)
+                let fov = if g.craft == Craft::Wingsuit { 74.0 } else { 62.0 };
+                Camera::new(pos, dir, g.bank * 0.55, fov)
             }
             View::Cockpit => {
-                let dir = Vec3::new(f.x * g.gamma.cos(), g.gamma.sin() + 0.02 * shake, f.z * g.gamma.cos());
-                Camera::new(g.pos + Vec3::new(0.0, 0.9, 0.0), dir, g.bank, 70.0)
+                let _ = f;
+                let dir = g.nose() + Vec3::new(0.0, 0.02 * shake, 0.0);
+                Camera::new(g.pos + Vec3::new(0.0, 0.9, 0.0), dir, g.bank, if g.craft == Craft::Wingsuit { 80.0 } else { 70.0 })
             }
         }
     }
@@ -460,11 +517,13 @@ fn help(buf: &mut Buffer, area: Rect) {
         "",
         "  ← → or A D   bank and turn",
         "  ↑ ↓ or W S   nose down (faster) / nose up (slower)",
-        "  b (hold)     airbrakes: lose height, and land",
+        "  b (hold)     airbrakes (sailplane): lose height, and land",
         "  i            swap ↑ and ↓",
         "  l            wings level by themselves, or stay banked",
         "  v            chase view or cockpit",
         "  n            ASCII, octants, sextants, quadrants, half blocks, braille",
+        "  p            pull the parachute (wingsuit)",
+        "  1 2 3 4      sailplane, hang glider, paraglider, wingsuit",
         "  space        pause",
         "  r            fly again",
         "  q or Esc     quit",

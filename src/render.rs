@@ -16,7 +16,7 @@ use crate::air::{wrap_delta, Air, CLOUD_BASE};
 use crate::blit::{self, Blitter};
 use crate::camera::Camera;
 use crate::course::Course;
-use crate::glider::Glider;
+use crate::glider::{Craft, Glider};
 use crate::math::Vec3;
 use crate::terrain::{self, smooth, vnoise, Terrain, SIZE, SNOW, WATER};
 
@@ -441,7 +441,7 @@ fn draw_rings(img: &mut [Rgb], depth: &[f32], pw: usize, ph: usize, cam: &Camera
 
 /// The glider as a few flat-shaded triangles, for the chase view.
 fn draw_glider(img: &mut [Rgb], depth: &mut [f32], pw: usize, ph: usize, cam: &Camera, g: &Glider, sun: Vec3) {
-    let fwd = Vec3::new(g.yaw.sin() * g.gamma.cos(), g.gamma.sin(), g.yaw.cos() * g.gamma.cos());
+    let fwd = Vec3::new(g.yaw.sin() * g.pitch.cos(), g.pitch.sin(), g.yaw.cos() * g.pitch.cos());
     let r0 = Vec3::new(0.0, 1.0, 0.0).cross(fwd).normalize();
     let u0 = fwd.cross(r0);
     let (s, c) = g.bank.sin_cos();
@@ -452,25 +452,63 @@ fn draw_glider(img: &mut [Rgb], depth: &mut [f32], pw: usize, ph: usize, cam: &C
     let white = Vec3::new(0.82, 0.82, 0.8);
     let red = Vec3::new(0.7, 0.06, 0.04);
     let canopy = Vec3::new(0.05, 0.08, 0.12);
-    let tris: Vec<([Vec3; 3], Vec3)> = vec![
-        // wings, with a little dihedral, red tips
-        ([at(-6.2, 0.25, 0.35), at(0.0, 0.0, 0.5), at(0.0, 0.0, -0.45)], white),
-        ([at(-6.2, 0.25, 0.35), at(0.0, 0.0, -0.45), at(-6.2, 0.25, -0.1)], white),
-        ([at(6.2, 0.25, 0.35), at(0.0, 0.0, 0.5), at(0.0, 0.0, -0.45)], white),
-        ([at(6.2, 0.25, 0.35), at(0.0, 0.0, -0.45), at(6.2, 0.25, -0.1)], white),
-        ([at(-6.2, 0.25, 0.35), at(-7.6, 0.4, 0.2), at(-6.2, 0.25, -0.1)], red),
-        ([at(-7.6, 0.4, 0.2), at(-7.6, 0.4, -0.15), at(-6.2, 0.25, -0.1)], red),
-        ([at(6.2, 0.25, 0.35), at(7.6, 0.4, 0.2), at(6.2, 0.25, -0.1)], red),
-        ([at(7.6, 0.4, 0.2), at(7.6, 0.4, -0.15), at(6.2, 0.25, -0.1)], red),
-        // fuselage: top, sides
-        ([at(0.0, 0.1, 3.4), at(-0.35, 0.0, 0.8), at(0.35, 0.0, 0.8)], white),
-        ([at(-0.35, 0.0, 0.8), at(0.35, 0.0, 0.8), at(0.0, 0.15, -4.4)], white),
-        ([at(0.0, 0.1, 3.4), at(0.0, -0.45, 1.0), at(0.0, -0.1, -4.4)], white),
-        ([at(-0.3, 0.05, 2.6), at(0.3, 0.05, 2.6), at(0.0, 0.42, 1.1)], canopy),
-        // tail: fin and tailplane
-        ([at(0.0, 0.15, -3.6), at(0.0, 1.35, -4.4), at(0.0, 0.15, -4.5)], white),
-        ([at(-1.3, 1.35, -4.2), at(1.3, 1.35, -4.2), at(0.0, 1.35, -4.6)], red),
-    ];
+    let suit = Vec3::new(0.95, 0.42, 0.05);
+    let dark = Vec3::new(0.08, 0.08, 0.1);
+    let tris: Vec<([Vec3; 3], Vec3)> = match g.craft {
+        Craft::Sailplane => vec![
+            // wings, with a little dihedral, red tips
+            ([at(-6.2, 0.25, 0.35), at(0.0, 0.0, 0.5), at(0.0, 0.0, -0.45)], white),
+            ([at(-6.2, 0.25, 0.35), at(0.0, 0.0, -0.45), at(-6.2, 0.25, -0.1)], white),
+            ([at(6.2, 0.25, 0.35), at(0.0, 0.0, 0.5), at(0.0, 0.0, -0.45)], white),
+            ([at(6.2, 0.25, 0.35), at(0.0, 0.0, -0.45), at(6.2, 0.25, -0.1)], white),
+            ([at(-6.2, 0.25, 0.35), at(-7.6, 0.4, 0.2), at(-6.2, 0.25, -0.1)], red),
+            ([at(-7.6, 0.4, 0.2), at(-7.6, 0.4, -0.15), at(-6.2, 0.25, -0.1)], red),
+            ([at(6.2, 0.25, 0.35), at(7.6, 0.4, 0.2), at(6.2, 0.25, -0.1)], red),
+            ([at(7.6, 0.4, 0.2), at(7.6, 0.4, -0.15), at(6.2, 0.25, -0.1)], red),
+            // fuselage: top, sides
+            ([at(0.0, 0.1, 3.4), at(-0.35, 0.0, 0.8), at(0.35, 0.0, 0.8)], white),
+            ([at(-0.35, 0.0, 0.8), at(0.35, 0.0, 0.8), at(0.0, 0.15, -4.4)], white),
+            ([at(0.0, 0.1, 3.4), at(0.0, -0.45, 1.0), at(0.0, -0.1, -4.4)], white),
+            ([at(-0.3, 0.05, 2.6), at(0.3, 0.05, 2.6), at(0.0, 0.42, 1.1)], canopy),
+            // tail: fin and tailplane
+            ([at(0.0, 0.15, -3.6), at(0.0, 1.35, -4.4), at(0.0, 0.15, -4.5)], white),
+            ([at(-1.3, 1.35, -4.2), at(1.3, 1.35, -4.2), at(0.0, 1.35, -4.6)], red),
+        ],
+        Craft::HangGlider => vec![
+            // the delta: nose forward, swept to the tips, a keel down the middle
+            ([at(0.0, 1.6, 1.6), at(-5.0, 1.75, -1.2), at(0.0, 1.5, -1.0)], red),
+            ([at(0.0, 1.6, 1.6), at(5.0, 1.75, -1.2), at(0.0, 1.5, -1.0)], Vec3::new(0.95, 0.75, 0.1)),
+            ([at(-5.0, 1.75, -1.2), at(-4.6, 1.75, -1.6), at(0.0, 1.5, -1.0)], white),
+            ([at(5.0, 1.75, -1.2), at(4.6, 1.75, -1.6), at(0.0, 1.5, -1.0)], white),
+            // the pilot, prone under the wing, and the base bar
+            ([at(-0.25, 0.3, 0.6), at(0.25, 0.3, 0.6), at(0.0, 0.35, -1.3)], dark),
+            ([at(-0.7, 0.4, 0.5), at(0.7, 0.4, 0.5), at(0.0, 1.5, 0.3)], dark),
+        ],
+        Craft::Paraglider | Craft::Canopy => {
+            // the canopy: an arch of cells above, the pilot hanging below
+            let (span, above, chord) = if g.craft == Craft::Paraglider { (5.6, 7.0, 2.4) } else { (3.6, 5.0, 2.0) };
+            let colour = if g.craft == Craft::Paraglider { Vec3::new(0.1, 0.45, 0.85) } else { Vec3::new(0.85, 0.15, 0.1) };
+            let mut v = Vec::new();
+            let cells = 8;
+            for i in 0..cells {
+                let a0 = -1.1 + 2.2 * i as f64 / cells as f64;
+                let a1 = -1.1 + 2.2 * (i + 1) as f64 / cells as f64;
+                let p = |a: f64, z: f64| at(span * a.sin(), above - span * 0.45 * (1.0 - a.cos()), z);
+                let c = if i % 2 == 0 { colour } else { colour * 0.8 + white * 0.2 };
+                v.push(([p(a0, chord * 0.6), p(a1, chord * 0.6), p(a1, -chord * 0.4)], c));
+                v.push(([p(a0, chord * 0.6), p(a1, -chord * 0.4), p(a0, -chord * 0.4)], c));
+            }
+            v.push(([at(-0.3, 0.0, 0.3), at(0.3, 0.0, 0.3), at(0.0, -0.9, 0.0)], dark));
+            v
+        }
+        Craft::Wingsuit => vec![
+            // arms to the feet in one wing, the legs' wing behind
+            ([at(0.0, 0.0, 1.0), at(-0.95, 0.0, -0.2), at(0.95, 0.0, -0.2)], suit),
+            ([at(-0.95, 0.0, -0.2), at(0.95, 0.0, -0.2), at(0.0, 0.0, -0.8)], suit),
+            ([at(-0.35, 0.0, -0.4), at(0.35, 0.0, -0.4), at(0.0, 0.0, -1.0)], dark),
+            ([at(-0.12, 0.08, 0.95), at(0.12, 0.08, 0.95), at(0.0, 0.1, 0.65)], dark),
+        ],
+    };
     for (v, alb) in tris {
         let n = (v[1] - v[0]).cross(v[2] - v[0]).normalize();
         let lit = 0.35 + 1.6 * n.dot(sun).abs();
