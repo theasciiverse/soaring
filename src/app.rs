@@ -413,7 +413,6 @@ impl App {
             // the stick moves the selection, repeating while held
             let dir = if y < -0.6 { -1 } else if y > 0.6 { 1 } else { 0 };
             let now = Instant::now();
-            let dpad = pressed.iter().any(|b| matches!(b, Button::Up | Button::Down));
             match self.nav {
                 _ if dir == 0 => self.nav = None,
                 Some((d, at)) if d == dir => {
@@ -423,9 +422,7 @@ impl App {
                     }
                 }
                 _ => {
-                    if !dpad {
-                        self.menu_move(dir);
-                    }
+                    self.menu_move(dir);
                     self.nav = Some((dir, now + Duration::from_millis(380)));
                 }
             }
@@ -888,5 +885,51 @@ fn help(buf: &mut Buffer, area: Rect) {
     for (i, l) in lines.iter().enumerate() {
         let st = if i == 0 { st.fg(Color::Rgb(255, 210, 120)).add_modifier(Modifier::BOLD) } else { st };
         buf.set_string(x0 + 2, y0 + 1 + i as u16, l, st);
+    }
+}
+
+#[cfg(test)]
+mod pad_menu {
+    use super::*;
+
+    fn press(app: &mut App, b: Option<Button>) {
+        let mut st = PadState::default();
+        if let Some(b) = b {
+            st.held = vec![b];
+            st.pressed = vec![b];
+            match b {
+                Button::Up => st.y = -1.0,
+                Button::Down => st.y = 1.0,
+                _ => {}
+            }
+        }
+        app.on_pad(st);
+    }
+
+    #[test]
+    fn the_d_pad_moves_the_menu_on_each_press() {
+        let mut app = App::new(crate::blit::Blitter::Half, false);
+        let sel = |a: &App| a.menu.as_ref().unwrap().sel;
+        for _ in 0..3 {
+            press(&mut app, Some(Button::Down));
+            press(&mut app, None);
+        }
+        assert_eq!(sel(&app), 3, "three taps down");
+        press(&mut app, Some(Button::Up));
+        press(&mut app, None);
+        assert_eq!(sel(&app), 2, "one tap up");
+        // right on a setting changes it
+        for _ in 0..2 {
+            press(&mut app, Some(Button::Down));
+            press(&mut app, None);
+        }
+        let inv = app.invert;
+        press(&mut app, Some(Button::Right));
+        assert_ne!(app.invert, inv, "right swaps the stick setting");
+        // A on a flight starts it
+        app.menu.as_mut().unwrap().sel = 1;
+        press(&mut app, Some(Button::South));
+        assert!(app.menu.is_none());
+        assert_eq!(app.glider.craft, Craft::HangGlider);
     }
 }

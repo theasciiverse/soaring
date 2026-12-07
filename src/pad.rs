@@ -110,6 +110,15 @@ impl Pads {
                 st.x += dead(pad.value(Axis::LeftStickX) as f64);
                 // gilrs has y up
                 st.y -= dead(pad.value(Axis::LeftStickY) as f64);
+                // a d-pad some mappings give as axes rather than buttons
+                for (axis, neg, pos) in [(Axis::DPadX, Button::Left, Button::Right), (Axis::DPadY, Button::Down, Button::Up)] {
+                    let v = pad.value(axis);
+                    if v < -0.5 {
+                        st.held.push(neg);
+                    } else if v > 0.5 {
+                        st.held.push(pos);
+                    }
+                }
                 for (b, ours) in [
                     (B::South, Button::South),
                     (B::East, Button::East),
