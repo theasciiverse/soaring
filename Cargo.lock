@@ -786,7 +786,6 @@ dependencies = [
  "crossterm",
  "env_logger",
  "gilrs",
- "libc",
  "log",
  "ratatui",
 ]

@@ -221,17 +221,13 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   v chase or cockpit, n characters, space pause, r again, h help), held
   keys by release events or the 0.32 s rule, the HUD (height, speed,
   vario, rings, time, next ring, wind, vario tape), session logging.
-- `pad.rs`: game pads and joysticks. Linux reads `/dev/input/js*` with
-  its own code (libc ioctls for the axis and button maps): those are
-  world-readable where the event devices are not (David's 8BitDo SF30 Pro
-  on beast: event25 root:input only, js3 readable), and gilrs on Linux
-  reads only event devices and links libudev, which the static build
-  cannot. Tablets and 3D mice also make js devices; they are skipped by
-  their ABS_MISC. Pads that pass for an Xbox One S over Bluetooth
-  (045e:02e0, as the 8BitDo does in its Android mode) send plain button
-  numbers 0x130 to 0x139, read in the order A B X Y LB RB View Menu (as
-  SDL's controller database has it); an axis resting at -32767 when
-  opened is an analog trigger. Windows (XInput) and macOS use gilrs 0.11.
+- `pad.rs`: game pads through gilrs 0.11 (xinput backend), as in
+  Sleighride: optional `gamepad` feature, on by default; only pads with an
+  SDL mapping are used (`SOARING_ANY_PAD=1` for the rest), which also
+  leaves out the 3D mice and tablets that look like pads; buttons by place,
+  read as state each frame. Linux links libudev dynamically, so the
+  release is a glibc build with `libudev1` as a system dependency, as
+  Sleighride's.
 - Tests: `cargo test --release` checks the clouds sit over thermals and
   flies every craft's course with an autopilot: sailplane 45 of 45 rings
   and the strip in about 13 minutes, hang glider 28 of 28 and the strip,

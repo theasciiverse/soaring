@@ -19,8 +19,10 @@ A game pad or joystick flies too: the stick or d-pad banks and sets the
 speed, the shoulders and triggers hold the airbrakes, the bottom button pulls
 the parachute (or flies again after a landing), the top one switches the
 view, the left one starts again, Start opens the menu and Select the help.
-On Linux the pad is read from `/dev/input/js*`, which needs no group or udev
-rules; Windows (XInput) and macOS go through gilrs.
+Pads go through gilrs, buttons by place from SDL's mapping database;
+`SOARING_ANY_PAD=1` takes pads missing from it. On Linux the build links
+libudev (`libudev1`); `--no-default-features` builds without pad support.
+Use `RUST_LOG=soaring=debug` for the session log, as gilrs is chatty.
 
 An Asciiverse title, in development. The ASCII glyph shapes are measured
 from DejaVu Sans Mono.
