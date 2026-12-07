@@ -251,7 +251,7 @@ impl Course {
             let err = (dx.atan2(dz) - g.yaw + PI).rem_euclid(2.0 * PI) - PI;
             let want = g.bank_for(err, 1.6, 0.75);
             let roll = g.roll_for(want);
-            g.update(dt, &Controls { roll, pitch: 0.0, auto_level: false, brakes: false }, air, t, time);
+            g.update(dt, &Controls { roll, pitch: 0.0, stick: 0.0, auto_level: false, brakes: false }, air, t, time);
             time += dt;
             if g.state != State::Flying {
                 return None;
@@ -290,7 +290,7 @@ impl Course {
             let err = (want - g.yaw + PI).rem_euclid(2.0 * PI) - PI;
             let hold = (g.v * g.v / (crate::glider::G * radius)).atan() * side;
             let bank = (hold + g.bank_for(err, 1.2, 0.5)).clamp(-0.9, 0.9);
-            g.update(dt, &Controls { roll: g.roll_for(bank), pitch: 0.0, auto_level: false, brakes: false }, air, t, time);
+            g.update(dt, &Controls { roll: g.roll_for(bank), pitch: 0.0, stick: 0.0, auto_level: false, brakes: false }, air, t, time);
             time += dt;
             if g.state != State::Flying {
                 return None;

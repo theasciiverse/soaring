@@ -70,8 +70,13 @@ pub enum State {
 pub struct Controls {
     /// -1 roll left, +1 roll right.
     pub roll: f64,
-    /// +1 nose down (faster), -1 nose up (slower).
+    /// +1 nose down (faster), -1 nose up (slower): moves the trimmed
+    /// speed, and it stays where it is left (the keys).
     pub pitch: f64,
+    /// A stick held forward (+1) or back (-1) from the trimmed speed:
+    /// forward toward the top speed, back toward minimum sink, and let go
+    /// it flies the trimmed speed again (a game pad's stick).
+    pub stick: f64,
     /// Roll back to level when the roll key is let go.
     pub auto_level: bool,
     /// Airbrakes out: much more sink, for losing height and landing.
@@ -103,6 +108,8 @@ pub struct Glider {
     /// pulling up shows the sky.
     pub pitch: f64,
     pub stalled: bool,
+    /// How deep in the stall, 0 to 1, eased so it cannot flicker.
+    stall_depth: f64,
     pub state: State,
     /// Ground track speed, m/s.
     pub ground_speed: f64,
@@ -118,7 +125,21 @@ impl Glider {
         let v = craft.spec().v_trim;
         // a wingsuit exit starts slow and dives for speed
         let (v, target_v) = if craft == Craft::Wingsuit { (32.0, 58.0) } else { (v, v) };
-        Glider { craft, pos, yaw, bank: 0.0, v, target_v, roll_vel: 0.0, acc: 0.0, vario: 0.0, gamma: 0.0, pitch: 0.0, stalled: false, state: State::Flying, ground_speed: v, distance: 0.0, shake: 0.0, brakes: false }
+        let mut g = Glider { craft, pos, yaw, bank: 0.0, v, target_v, roll_vel: 0.0, acc: 0.0, vario: 0.0, gamma: 0.0, pitch: 0.0, stalled: false, stall_depth: 0.0, state: State::Flying, ground_speed: v, distance: 0.0, shake: 0.0, brakes: false };
+        g.pitch = g.alpha();
+        g
+    }
+
+    /// The angle of attack: the craft's trim angle, growing as the speed
+    /// falls.
+    fn alpha(&self) -> f64 {
+        let trim: f64 = match self.craft {
+            Craft::Sailplane => 4.0,
+            Craft::HangGlider => 6.0,
+            Craft::Wingsuit => 10.0,
+            Craft::Paraglider | Craft::Canopy => 0.0,
+        };
+        (trim.to_radians() * (self.craft.spec().v_trim / self.v.max(5.0)).powi(2)).min(0.4)
     }
 
     pub fn forward(&self) -> Vec3 {
@@ -222,25 +243,43 @@ impl Glider {
         };
         self.roll_vel += (want - self.roll_vel) * (1.0 - (-dt / spec.roll_lag).exp());
         self.bank += self.roll_vel * dt;
-        if self.bank.abs() > spec.max_bank {
-            self.bank = self.bank.clamp(-spec.max_bank, spec.max_bank);
-            self.roll_vel = 0.0;
+        // no steeper than the speed holds: the bank whose stall speed is
+        // the speed now, less a margin (so a turn alone never stalls)
+        let hold = if spec.v_stall > 0.0 { ((spec.v_stall / self.v.max(1.0)).powi(2) * 1.1).min(1.0).acos() } else { spec.max_bank };
+        let lim = spec.max_bank.min(hold.max(10f64.to_radians()));
+        if self.bank.abs() > lim {
+            self.bank = self.bank.clamp(-lim, lim);
+            if self.roll_vel * self.bank > 0.0 {
+                self.roll_vel = 0.0;
+            }
         }
 
         // pitch sets the speed to fly; speed and height trade on the way
+        let slowest = spec.v_stall * 1.08;
         if c.pitch != 0.0 && spec.pitch_rate > 0.0 {
-            self.target_v = (self.target_v + c.pitch * spec.pitch_rate * dt).clamp(spec.v_stall * 0.85, spec.v_max);
+            self.target_v = (self.target_v + c.pitch * spec.pitch_rate * dt).clamp(slowest, spec.v_max);
         }
         let stall = self.stall_speed(self.bank);
-        self.stalled = self.v < stall;
+        // the stick: forward and back from the trimmed speed
+        let s = c.stick.clamp(-1.0, 1.0);
+        let mut fly = if s >= 0.0 { self.target_v + s * (spec.v_max - self.target_v) } else { self.target_v + s * (self.target_v - slowest).max(0.0) };
+        // in a turn, fly faster: never under 1.12 times the stall speed
+        if spec.v_stall > 0.0 {
+            fly = fly.max(stall * 1.12);
+        }
+        // a stall comes on below the stall speed and goes once well above
+        // it, easing in and out
+        self.stalled = if self.stalled { self.v < stall * 1.05 } else { self.v < stall * 0.97 };
+        let depth = if self.stalled { 1.0 } else { 0.0 };
+        self.stall_depth += (depth - self.stall_depth) * (1.0 - (-dt * 3.0).exp());
         if self.stalled {
             // the nose drops and the wing unloads: speed comes back
-            self.target_v = self.target_v.max(stall * 1.25);
+            fly = fly.max(stall * 1.25);
             self.bank *= (-dt * 0.8).exp();
         }
         // the speed eases toward the speed to fly, and the change itself
         // builds over the pitch lag, so the nose moves smoothly
-        let want = ((self.target_v - self.v) * 1.5).clamp(-spec.accel, spec.accel);
+        let want = ((fly - self.v) * 1.5).clamp(-spec.accel, spec.accel);
         self.acc += (want - self.acc) * (1.0 - (-dt / spec.pitch_lag).exp());
         let dv = self.acc * dt;
         let v0 = self.v;
@@ -250,9 +289,7 @@ impl Glider {
 
         let (w, rough) = air.lift(t, self.pos, time);
         let mut sink = self.sink(self.v, self.bank);
-        if self.stalled {
-            sink += 3.5;
-        }
+        sink += 3.5 * self.stall_depth;
         if c.brakes && self.craft == Craft::Sailplane {
             sink += 2.6 + 0.04 * self.v;
         }
@@ -275,14 +312,7 @@ impl Glider {
         let dy = climb * dt + energy_dh;
         let gamma = (dy / dt.max(1e-6)).atan2(self.v);
         self.gamma += (gamma - self.gamma) * (1.0 - (-dt * 2.5).exp());
-        let alpha_trim: f64 = match self.craft {
-            Craft::Sailplane => 4.0,
-            Craft::HangGlider => 6.0,
-            Craft::Wingsuit => 10.0,
-            Craft::Paraglider | Craft::Canopy => 0.0,
-        };
-        let alpha = (alpha_trim.to_radians() * (spec.v_trim / self.v.max(5.0)).powi(2)).min(0.4);
-        self.pitch = self.gamma + alpha;
+        self.pitch = self.gamma + self.alpha();
         self.pos = Vec3::new((self.pos.x + ground.x * dt).rem_euclid(SIZE), self.pos.y + dy, (self.pos.z + ground.z * dt).rem_euclid(SIZE));
 
         // the ground

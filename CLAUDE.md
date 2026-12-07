@@ -206,6 +206,16 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   `roll_for` and `bank_for` (damped by the turn already going) steer the
   planner and the autopilot without swinging. The stick has Sleighride's
   curve (1.6 past the dead zone).
+  Stalls (David, 2026-12-07: stalls kept coming and the craft jerked):
+  stall speed grows with bank, and at full bank it was above trim (the
+  sailplane's 60 degrees stalls at 25 m/s, trim 24), and the pad's stick
+  wound the trimmed speed down with any back pressure. Now the pad's stick
+  is a position (forward toward top speed, back toward minimum sink, let go
+  the trimmed speed; `Controls::stick`), the keys still trim; the speed to
+  fly never drops under 1.12 times the stall speed for the bank, and the
+  bank never goes past what the speed holds; the stall has hysteresis
+  (in below 0.97, out above 1.05 times) and its sink eases in. A test
+  flies each craft through pad turns and checks for stalls and jumps.
 - `course.rs`: the sailplane's rings laid on a 1:22 glide, the ridge rings
   found by looking ahead for the best lift at height with a clear line,
   the spiral 7.5 m a ring at 95 m round its own thermal. The other crafts'

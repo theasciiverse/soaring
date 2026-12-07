@@ -476,7 +476,8 @@ impl App {
         let stick = if self.invert { self.pad.y } else { -self.pad.y };
         let c = Controls {
             roll: (on(Act::RollRight) - on(Act::RollLeft) + self.pad.x).clamp(-1.0, 1.0),
-            pitch: (on(Act::Faster) - on(Act::Slower) + stick).clamp(-1.0, 1.0),
+            pitch: on(Act::Faster) - on(Act::Slower),
+            stick,
             auto_level: self.auto_level,
             brakes: on(Act::Brakes) > 0.0 || self.pad.holds(Button::Shoulder),
         };
@@ -610,7 +611,7 @@ impl App {
 
     /// Fly for a while with fixed controls, for screenshots and tests.
     pub fn autofly(&mut self, secs: f64, roll: f64, pitch: f64) {
-        let c = Controls { roll, pitch, auto_level: self.auto_level, brakes: false };
+        let c = Controls { roll, pitch, stick: 0.0, auto_level: self.auto_level, brakes: false };
         let steps = (secs * 120.0) as usize;
         for _ in 0..steps {
             let p0 = self.glider.pos;
@@ -931,5 +932,42 @@ mod pad_menu {
         press(&mut app, Some(Button::South));
         assert!(app.menu.is_none());
         assert_eq!(app.glider.craft, Craft::HangGlider);
+    }
+}
+
+#[cfg(test)]
+mod pad_flying {
+    use super::*;
+
+    /// A pad held in a steep turn with a little back pressure, then the
+    /// turn reversed, then the stick pulled right back: no stall, and
+    /// nothing jumps from one frame to the next.
+    #[test]
+    fn a_pad_turn_does_not_stall_or_jerk() {
+        let mut app = App::new(crate::blit::Blitter::Half, false);
+        for craft in [Craft::Sailplane, Craft::HangGlider, Craft::Paraglider, Craft::Wingsuit] {
+            app.start(craft);
+            app.menu = None;
+            let dt = 1.0 / 60.0;
+            let (mut bank0, mut pitch0) = (app.glider.bank, app.glider.pitch);
+            let mut worst: (f64, f64) = (0.0, 0.0);
+            for i in 0..(30.0 / dt) as usize {
+                let t = i as f64 * dt;
+                let (x, y) = if t < 10.0 { (1.0, 0.25) } else if t < 20.0 { (-1.0, 0.25) } else { (0.0, 1.0) };
+                app.on_pad(PadState { x, y, held: vec![], pressed: vec![] });
+                app.update(dt);
+                let g = &app.glider;
+                if g.state != State::Flying {
+                    break;
+                }
+                assert!(!g.stalled, "{craft:?} stalled at {t:.1} s, v {:.1}, bank {:.0}", g.v, g.bank.to_degrees());
+                worst.0 = worst.0.max((g.bank - bank0).abs().to_degrees());
+                worst.1 = worst.1.max((g.pitch - pitch0).abs().to_degrees());
+                bank0 = g.bank;
+                pitch0 = g.pitch;
+            }
+            println!("{craft:?}: biggest change in a frame: bank {:.2} deg, nose {:.2} deg", worst.0, worst.1);
+            assert!(worst.0 < 2.5 && worst.1 < 1.5, "{craft:?} jerks: {worst:?}");
+        }
     }
 }

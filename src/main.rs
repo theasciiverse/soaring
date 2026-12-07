@@ -321,7 +321,7 @@ mod fly_course {
                 let lowish = g.agl(&app.terrain) < 60.0;
                 (g.roll_for(want_bank), g.pitch_for(if lowish { circle } else { cruise }), craft == Craft::Sailplane && g.agl(&app.terrain) > 30.0)
             };
-            let c = Controls { roll, pitch: if pitch.abs() < 0.05 { 0.0 } else { pitch }, auto_level: false, brakes };
+            let c = Controls { roll, pitch: if pitch.abs() < 0.05 { 0.0 } else { pitch }, stick: 0.0, auto_level: false, brakes };
             let p0 = app.glider.pos;
             app.glider.update(dt, &c, &app.air, &app.terrain, app.time);
             app.time += dt;
