@@ -300,14 +300,14 @@ mod fly_course {
                 // above the ring in a climb: push out of the core, fast, as a pilot would
                 let high = circling && craft != Craft::Sailplane && r.c.y - g.pos.y < -8.0;
                 let lim = if high && to_ring > 30.0 { 0.35 } else { 0.75 };
-                let want_bank = (err * if craft == Craft::Wingsuit { 3.0 } else { 1.6 }).clamp(-lim, lim);
-                let roll = ((want_bank - g.bank) * 4.0).clamp(-1.0, 1.0);
+                let want_bank = g.bank_for(err, if craft == Craft::Wingsuit { 3.0 } else { 1.6 }, lim);
+                let roll = g.roll_for(want_bank);
                 let dist = (dx * dx + dz * dz).sqrt().max(1.0);
                 let slope = (r.c.y - g.pos.y) / dist;
                 let glide = match craft { Craft::Sailplane => 0.045, Craft::HangGlider => 0.09, Craft::Paraglider => 0.11, _ => 0.33 };
                 let ridge = r.leg == 0 && matches!(craft, Craft::HangGlider | Craft::Paraglider);
                 let want_v = if craft == Craft::Wingsuit { 58.0 } else if high { fast } else if ridge { craft.spec().v_trim } else if circling { circle } else if slope < -glide * 1.6 { fast } else if slope > -glide * 0.7 { circle } else { cruise };
-                (roll, ((want_v - g.v) * 0.5).clamp(-1.0, 1.0), craft == Craft::Sailplane && slope < -0.09 && r.c.y - g.pos.y < -15.0)
+                (roll, g.pitch_for(want_v), craft == Craft::Sailplane && slope < -0.09 && r.c.y - g.pos.y < -15.0)
             } else {
                 if craft == Craft::Wingsuit {
                     app.glider.deploy();
@@ -317,11 +317,11 @@ mod fly_course {
                 let az = crate::terrain::AIRFIELD.1 * crate::terrain::SIZE - crate::terrain::STRIP.1;
                 // (the canopy flies on straight: the club is beyond the lake)
                 let err = if g.craft == Craft::Canopy { 0.0 } else { wrap_pi(wrap_delta(g.pos.x, ax).atan2(wrap_delta(g.pos.z, az)) - g.yaw) };
-                let want_bank = (err * 1.2).clamp(-0.3, 0.3);
+                let want_bank = g.bank_for(err, 1.2, 0.3);
                 let lowish = g.agl(&app.terrain) < 60.0;
-                (((want_bank - g.bank) * 4.0).clamp(-1.0, 1.0), ((if lowish { circle } else { cruise } - g.v) * 0.5).clamp(-1.0, 1.0), craft == Craft::Sailplane && g.agl(&app.terrain) > 30.0)
+                (g.roll_for(want_bank), g.pitch_for(if lowish { circle } else { cruise }), craft == Craft::Sailplane && g.agl(&app.terrain) > 30.0)
             };
-            let c = Controls { roll: if roll.abs() < 0.05 { 0.0 } else { roll }, pitch: if pitch.abs() < 0.05 { 0.0 } else { pitch }, auto_level: false, brakes };
+            let c = Controls { roll, pitch: if pitch.abs() < 0.05 { 0.0 } else { pitch }, auto_level: false, brakes };
             let p0 = app.glider.pos;
             app.glider.update(dt, &c, &app.air, &app.terrain, app.time);
             app.time += dt;

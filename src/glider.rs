@@ -33,6 +33,10 @@ pub struct Spec {
     pitch_rate: f64,
     /// How fast the speed follows, m/s per second.
     accel: f64,
+    /// Inertia: how long the roll rate takes to build or die away, and the
+    /// change of speed (so the nose), in seconds.
+    roll_lag: f64,
+    pitch_lag: f64,
 }
 
 impl Craft {
@@ -40,18 +44,18 @@ impl Craft {
         let deg = std::f64::consts::PI / 180.0;
         match self {
             // minimum sink 0.55 m/s at 76 km/h, best glide about 1:43 at 108 km/h
-            Craft::Sailplane => Spec { a: 1.4847e-5, b: 8.662, v_stall: 17.5, v_max: 70.0, v_trim: 24.0, max_bank: 60.0 * deg, roll_rate: 50.0 * deg, pitch_rate: 14.0, accel: 4.0 },
+            Craft::Sailplane => Spec { a: 1.4847e-5, b: 8.662, v_stall: 17.5, v_max: 70.0, v_trim: 24.0, max_bank: 60.0 * deg, roll_rate: 50.0 * deg, pitch_rate: 14.0, accel: 4.0, roll_lag: 0.45, pitch_lag: 0.55 },
             // a flex wing: minimum sink about 0.9 m/s at 36 km/h, best glide
             // about 13:1 at 45 km/h, 100 km/h at most
-            Craft::HangGlider => Spec { a: 2.25e-4, b: 6.75, v_stall: 8.5, v_max: 28.0, v_trim: 11.5, max_bank: 55.0 * deg, roll_rate: 40.0 * deg, pitch_rate: 8.0, accel: 3.0 },
+            Craft::HangGlider => Spec { a: 2.25e-4, b: 6.75, v_stall: 8.5, v_max: 28.0, v_trim: 11.5, max_bank: 55.0 * deg, roll_rate: 40.0 * deg, pitch_rate: 8.0, accel: 3.0, roll_lag: 0.6, pitch_lag: 0.6 },
             // minimum sink about 1.05 m/s at 34 km/h, trim 38 km/h, best glide
             // about 10:1, 56 km/h on the speed bar
-            Craft::Paraglider => Spec { a: 3.06e-4, b: 7.48, v_stall: 7.0, v_max: 15.5, v_trim: 10.5, max_bank: 50.0 * deg, roll_rate: 45.0 * deg, pitch_rate: 5.0, accel: 2.0 },
+            Craft::Paraglider => Spec { a: 3.06e-4, b: 7.48, v_stall: 7.0, v_max: 15.5, v_trim: 10.5, max_bank: 50.0 * deg, roll_rate: 45.0 * deg, pitch_rate: 5.0, accel: 2.0, roll_lag: 0.85, pitch_lag: 0.8 },
             // minimum sink about 14 m/s at 144 km/h, best glide about 3.3:1
             // near 180 km/h, as a big competition suit
-            Craft::Wingsuit => Spec { a: 5.47e-5, b: 420.0, v_stall: 30.0, v_max: 85.0, v_trim: 46.0, max_bank: 70.0 * deg, roll_rate: 110.0 * deg, pitch_rate: 22.0, accel: 9.0 },
+            Craft::Wingsuit => Spec { a: 5.47e-5, b: 420.0, v_stall: 30.0, v_max: 85.0, v_trim: 46.0, max_bank: 70.0 * deg, roll_rate: 110.0 * deg, pitch_rate: 22.0, accel: 9.0, roll_lag: 0.28, pitch_lag: 0.35 },
             // a ram-air canopy: about 40 km/h forward, 4.5 m/s down
-            Craft::Canopy => Spec { a: 0.0, b: 0.0, v_stall: 0.0, v_max: 12.0, v_trim: 11.0, max_bank: 35.0 * deg, roll_rate: 60.0 * deg, pitch_rate: 0.0, accel: 3.0 },
+            Craft::Canopy => Spec { a: 0.0, b: 0.0, v_stall: 0.0, v_max: 12.0, v_trim: 11.0, max_bank: 35.0 * deg, roll_rate: 60.0 * deg, pitch_rate: 0.0, accel: 3.0, roll_lag: 0.7, pitch_lag: 0.6 },
         }
     }
 }
@@ -84,6 +88,10 @@ pub struct Glider {
     /// Airspeed, m/s.
     pub v: f64,
     target_v: f64,
+    /// Roll rate now, rad/s, and the change of speed now, m/s per second:
+    /// both build up and die away rather than jump.
+    roll_vel: f64,
+    acc: f64,
     /// Climb rate of the air plus the glider's own sink: what a total
     /// energy variometer shows.
     pub vario: f64,
@@ -110,7 +118,7 @@ impl Glider {
         let v = craft.spec().v_trim;
         // a wingsuit exit starts slow and dives for speed
         let (v, target_v) = if craft == Craft::Wingsuit { (32.0, 58.0) } else { (v, v) };
-        Glider { craft, pos, yaw, bank: 0.0, v, target_v, vario: 0.0, gamma: 0.0, pitch: 0.0, stalled: false, state: State::Flying, ground_speed: v, distance: 0.0, shake: 0.0, brakes: false }
+        Glider { craft, pos, yaw, bank: 0.0, v, target_v, roll_vel: 0.0, acc: 0.0, vario: 0.0, gamma: 0.0, pitch: 0.0, stalled: false, state: State::Flying, ground_speed: v, distance: 0.0, shake: 0.0, brakes: false }
     }
 
     pub fn forward(&self) -> Vec3 {
@@ -129,6 +137,47 @@ impl Glider {
         let s = self.craft.spec();
         let n = 1.0 / bank.cos().max(0.2);
         s.a * v * v * v + s.b * n * n / v
+    }
+
+    /// The roll input that brings the bank to `want` smoothly, for the
+    /// planner and the autopilot: aim for a roll rate that closes the gap
+    /// over three of the craft's roll lags, which the lag cannot overshoot.
+    pub fn roll_for(&self, want: f64) -> f64 {
+        let s = self.craft.spec();
+        let rate = (want - self.bank) / (2.5 * s.roll_lag);
+        let u = (rate / s.roll_rate).clamp(-1.0, 1.0);
+        if u.abs() < 0.02 {
+            0.0
+        } else {
+            u
+        }
+    }
+
+    /// The bank to fly for a heading error, for the planner and the
+    /// autopilot: `k` per radian of error, damped by the turn already
+    /// going, so the roll lag does not set it swinging.
+    pub fn bank_for(&self, err: f64, k: f64, lim: f64) -> f64 {
+        let v = self.v.max(5.0);
+        let lag = 2.5 * self.craft.spec().roll_lag;
+        let turn = G * self.bank.tan() / v;
+        let d = ((1.4 * (G * k * lag / v).sqrt() - 1.0) * v / G).max(0.0);
+        (err * k - turn * d).clamp(-lim, lim)
+    }
+
+    /// The pitch input that sets the speed to fly to `want` (for the
+    /// autopilot in the tests).
+    #[cfg(test)]
+    pub fn pitch_for(&self, want: f64) -> f64 {
+        let s = self.craft.spec();
+        if s.pitch_rate <= 0.0 {
+            return 0.0;
+        }
+        let u = ((want - self.target_v) / (0.25 * s.pitch_rate)).clamp(-1.0, 1.0);
+        if u.abs() < 0.02 {
+            0.0
+        } else {
+            u
+        }
     }
 
     pub fn stall_speed(&self, bank: f64) -> f64 {
@@ -163,11 +212,19 @@ impl Glider {
         }
 
         let spec = self.craft.spec();
-        // roll
-        if c.roll != 0.0 {
-            self.bank = (self.bank + c.roll * spec.roll_rate * dt).clamp(-spec.max_bank, spec.max_bank);
+        // roll: the rate asked for, reached over the craft's roll lag
+        let want = if c.roll != 0.0 {
+            c.roll * spec.roll_rate
         } else if c.auto_level || self.craft != Craft::Sailplane {
-            self.bank *= (-dt * if self.craft == Craft::Sailplane { 1.4 } else { 3.0 }).exp();
+            -self.bank * if self.craft == Craft::Sailplane { 1.2 } else { 1.8 }
+        } else {
+            0.0
+        };
+        self.roll_vel += (want - self.roll_vel) * (1.0 - (-dt / spec.roll_lag).exp());
+        self.bank += self.roll_vel * dt;
+        if self.bank.abs() > spec.max_bank {
+            self.bank = self.bank.clamp(-spec.max_bank, spec.max_bank);
+            self.roll_vel = 0.0;
         }
 
         // pitch sets the speed to fly; speed and height trade on the way
@@ -181,7 +238,11 @@ impl Glider {
             self.target_v = self.target_v.max(stall * 1.25);
             self.bank *= (-dt * 0.8).exp();
         }
-        let dv = (self.target_v - self.v).clamp(-spec.accel * dt, spec.accel * dt);
+        // the speed eases toward the speed to fly, and the change itself
+        // builds over the pitch lag, so the nose moves smoothly
+        let want = ((self.target_v - self.v) * 1.5).clamp(-spec.accel, spec.accel);
+        self.acc += (want - self.acc) * (1.0 - (-dt / spec.pitch_lag).exp());
+        let dv = self.acc * dt;
         let v0 = self.v;
         self.v += dv;
         // a canopy opening brakes hard, without climbing
@@ -213,7 +274,7 @@ impl Glider {
         self.distance += self.ground_speed * dt;
         let dy = climb * dt + energy_dh;
         let gamma = (dy / dt.max(1e-6)).atan2(self.v);
-        self.gamma += (gamma - self.gamma) * (1.0 - (-dt * 5.0).exp());
+        self.gamma += (gamma - self.gamma) * (1.0 - (-dt * 2.5).exp());
         let alpha_trim: f64 = match self.craft {
             Craft::Sailplane => 4.0,
             Craft::HangGlider => 6.0,

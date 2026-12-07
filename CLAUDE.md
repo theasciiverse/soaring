@@ -197,15 +197,26 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   wingsuit), and the view and the model follow it: pushing over shows the
   ground (about -23 degrees while the sailplane accelerates), pulling up
   the sky.
+  Inertia (David, 2026-12-07: a pad press put the craft on its side or
+  nose at once): the roll rate builds and dies over a roll lag, and the
+  change of speed (so the nose) over a pitch lag, per craft: sailplane
+  0.45 / 0.55 s, hang glider 0.6 / 0.6, paraglider 0.85 / 0.8, wingsuit
+  0.28 / 0.35, canopy 0.7 / 0.6; the flight path follows at 2.5 per
+  second. Full stick for 1 s banks the sailplane about 30 degrees (was 50).
+  `roll_for` and `bank_for` (damped by the turn already going) steer the
+  planner and the autopilot without swinging. The stick has Sleighride's
+  curve (1.6 past the dead zone).
 - `course.rs`: the sailplane's rings laid on a 1:22 glide, the ridge rings
   found by looking ahead for the best lift at height with a clear line,
   the spiral 7.5 m a ring at 95 m round its own thermal. The other crafts'
   rings are placed by flying a copy of the craft (`fly_to`): each ring
   where it actually gets to at trim, so a ring is never out of reach; the
   ridge rings picked where the wind rises best, the climb rings (larger,
-  as the thermal sets the climb) every 40 degrees round the core, faced
-  along the chord they are flown on. A later ring counts too, those
-  between as missed.
+  as the thermal sets the climb) dropped every 40 degrees where the
+  planning craft is as it holds a steady circle round the core
+  (`Course::circle`), facing the way it flies. Planning legs get time
+  for the way at 3 m/s over the ground (into the wind the glide home
+  makes about 7). A later ring counts too, those between as missed.
 - `render.rs`: per-pixel ray march on every core, tussock, pasture, beech
   forest, rock, snow, braided river and strip by height, slope and noise;
   sun with soft shadows and cloud shadows, sky light, the lake's ripples

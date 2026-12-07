@@ -238,7 +238,8 @@ impl Course {
         let mut time = time;
         let dt = 1.0 / 15.0;
         let mut low = f64::MAX;
-        let steps = if hdist(g.pos, Vec3::new(x, 0.0, z)) > 1500.0 { 15 * 900 } else { 15 * 90 };
+        // time for the way at 3 m/s over the ground, into a headwind
+        let steps = 15 * (90 + (hdist(g.pos, Vec3::new(x, 0.0, z)) / 3.0) as usize);
         for _ in 0..steps {
             let dx = wrap_delta(g.pos.x, x);
             let dz = wrap_delta(g.pos.z, z);
@@ -248,14 +249,52 @@ impl Course {
                 return Some((g, time, low));
             }
             let err = (dx.atan2(dz) - g.yaw + PI).rem_euclid(2.0 * PI) - PI;
-            let want = (err * 1.6).clamp(-0.75, 0.75);
-            let roll = ((want - g.bank) * 4.0).clamp(-1.0, 1.0);
-            g.update(dt, &Controls { roll: if roll.abs() < 0.05 { 0.0 } else { roll }, pitch: 0.0, auto_level: false, brakes: false }, air, t, time);
+            let want = g.bank_for(err, 1.6, 0.75);
+            let roll = g.roll_for(want);
+            g.update(dt, &Controls { roll, pitch: 0.0, auto_level: false, brakes: false }, air, t, time);
             time += dt;
             if g.state != State::Flying {
                 return None;
             }
             low = low.min(g.agl(t));
+        }
+        None
+    }
+
+    /// Circle a thermal's core at this radius, turning toward it, until
+    /// `sweep` radians have gone round; for placing a spiral's rings.
+    fn circle(g: &Glider, time: f64, th: &Thermal, radius: f64, sweep: f64, air: &Air, t: &Terrain) -> Option<(Glider, f64)> {
+        let mut g = g.clone();
+        let mut time = time;
+        let dt = 1.0 / 15.0;
+        let core_dir = |g: &Glider| {
+            let (cx, cz) = air.core_at(th, g.pos.y);
+            Vec3::new(wrap_delta(g.pos.x, cx), 0.0, wrap_delta(g.pos.z, cz))
+        };
+        let c = core_dir(&g);
+        let side = if (c.x.atan2(c.z) - g.yaw + PI).rem_euclid(2.0 * PI) - PI >= 0.0 { 1.0 } else { -1.0 };
+        let mut last = (-c.x).atan2(-c.z);
+        let mut gone = 0.0;
+        for _ in 0..15 * 120 {
+            let c = core_dir(&g);
+            let d = c.mag().max(1.0);
+            let ang = (-c.x).atan2(-c.z);
+            gone += ((ang - last + PI).rem_euclid(2.0 * PI) - PI) * side;
+            last = ang;
+            if gone >= sweep {
+                return Some((g, time));
+            }
+            // along the circle, leaning in or out to hold the radius
+            let along = ang + side * PI / 2.0;
+            let want = along + side * ((d - radius) / radius).clamp(-0.6, 0.6);
+            let err = (want - g.yaw + PI).rem_euclid(2.0 * PI) - PI;
+            let hold = (g.v * g.v / (crate::glider::G * radius)).atan() * side;
+            let bank = (hold + g.bank_for(err, 1.2, 0.5)).clamp(-0.9, 0.9);
+            g.update(dt, &Controls { roll: g.roll_for(bank), pitch: 0.0, auto_level: false, brakes: false }, air, t, time);
+            time += dt;
+            if g.state != State::Flying {
+                return None;
+            }
         }
         None
     }
@@ -372,7 +411,6 @@ impl Course {
         // round the core at this radius, a ring every 40 degrees, each as
         // high as the craft has climbed by then
         let radius = if hang { 50.0 } else { 40.0 };
-        let psi0 = (cx - lead.x).atan2(cz - lead.z) - PI / 2.0;
         // until there is height for the glide home, with some to spare
         let ax = AIRFIELD.0 * SIZE;
         let home = Vec3::new(ax, 0.0, az + STRIP.1 - 60.0);
@@ -385,19 +423,12 @@ impl Course {
                     break;
                 }
             }
-            let (cx, cz) = air.core_at(&th, sim.pos.y);
-            let psi = psi0 + k as f64 * 40f64.to_radians();
-            let right = Vec3::new(psi.cos(), 0.0, -psi.sin());
-            let c = Vec3::new(cx, 0.0, cz) - right * radius;
-            if let Some((g, time, _)) = Self::fly_to(&sim, sim_time, c.x, c.z, 5.0, air, t) {
-                sim = g;
-                sim_time = time;
-            }
-            // facing along the chord from the ring before: the way it is flown
-            let prev = rings.last().map_or(c, |r: &Ring| r.c);
-            let n = Vec3::new(wrap_delta(prev.x, c.x), 0.0, wrap_delta(prev.z, c.z));
-            let n = if n.mag() > 1.0 { n.normalize() } else { heading_vec(psi) };
-            rings.push(Ring { c: Vec3::new(c.x, sim.pos.y - 6.0, c.z), n, r: ring_r + 14.0, leg: 1 });
+            // where the craft is after the next 40 degrees round, facing
+            // the way it flies
+            let Some((g, time)) = Self::circle(&sim, sim_time, &th, radius, 40f64.to_radians(), air, t) else { break };
+            sim = g;
+            sim_time = time;
+            rings.push(Ring { c: Vec3::new(sim.pos.x, sim.pos.y - 6.0, sim.pos.z), n: sim.forward(), r: ring_r + 14.0, leg: 1 });
         }
         let top = *rings.last().unwrap();
 

@@ -44,15 +44,14 @@ impl PadState {
     }
 }
 
-/// A stick value with a dead zone, rescaled so the edge of it is 0.
+/// A stick value: nothing in the dead zone, then gentle over the first
+/// half of the travel so small corrections stay small, full at the edge
+/// (Sleighride's curve).
 #[cfg(feature = "gamepad")]
 fn dead(v: f64) -> f64 {
     const D: f64 = 0.15;
-    if v.abs() < D {
-        0.0
-    } else {
-        (v - D * v.signum()) / (1.0 - D)
-    }
+    let x = ((v.abs() - D) / (1.0 - D)).clamp(0.0, 1.0);
+    x.powf(1.6) * v.signum()
 }
 
 #[cfg(feature = "gamepad")]
