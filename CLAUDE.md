@@ -2,7 +2,8 @@
 
 A flight sports game for the Asciiverse catalog: gliding as a sport, in the
 terminal. Our own game, Rust + Ratatui. First playable prototype built
-2026-12-07 (see "Prototype" below).
+2026-12-07 (see "Prototype" below). Repo github.com/theasciiverse/soaring
+(private, branch `main`).
 
 ## Where it comes from
 
