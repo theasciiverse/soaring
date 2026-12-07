@@ -9,11 +9,18 @@ club's strip. Or jump off the summit in a wingsuit and fly the gorge.
 cargo run --release
 ```
 
-`1` to `4` (or `-c sailplane|hang|para|wingsuit`) choose the craft. Arrows
-or WASD bank and set the speed, `b` holds the airbrakes, `p` pulls the
-wingsuit's parachute, `v` switches
-between the chase view and the cockpit, `n` changes the characters the
-picture is drawn in, `h` shows every key.
+The start menu chooses the craft and the settings; `Esc` opens it again in
+flight. `-c sailplane|hang|para|wingsuit` skips it and flies straight away.
+Arrows or WASD bank and set the speed, `b` holds the airbrakes, `p` pulls the
+wingsuit's parachute, `v` switches between the chase view and the cockpit,
+`n` changes the characters the picture is drawn in, `h` shows every key.
+
+A game pad or joystick flies too: the stick or d-pad banks and sets the
+speed, the shoulders and triggers hold the airbrakes, the bottom button pulls
+the parachute (or flies again after a landing), the top one switches the
+view, the left one starts again, Start opens the menu and Select the help.
+On Linux the pad is read from `/dev/input/js*`, which needs no group or udev
+rules; Windows (XInput) and macOS go through gilrs.
 
 An Asciiverse title, in development. The ASCII glyph shapes are measured
 from DejaVu Sans Mono.

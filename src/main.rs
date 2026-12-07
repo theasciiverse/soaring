@@ -7,6 +7,7 @@ mod glider;
 mod glyphs;
 mod math;
 mod octants;
+mod pad;
 mod render;
 mod terrain;
 
@@ -39,7 +40,8 @@ Gliding over a mountain valley: no engine, only height and the air.
       --cockpit         start in the cockpit view
       --fly SECS,ROLL,PITCH
                         (with --shot) fly that long first, controls -1..1
-  -c, --craft NAME      sailplane, hang, para or wingsuit (1 to 4)
+  -c, --craft NAME      fly straight away, without the menu: sailplane,
+                        hang, para or wingsuit (1 to 4)
   -h, --help            this text
   -V, --version         the version
 ";
@@ -57,6 +59,7 @@ fn main() -> io::Result<()> {
     let mut shot: Option<String> = None;
     let mut cockpit = false;
     let mut craft = glider::Craft::Sailplane;
+    let mut craft_given = false;
     let mut fly: Vec<f64> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -83,6 +86,7 @@ fn main() -> io::Result<()> {
             "--shot" => shot = args.next(),
             "--cockpit" => cockpit = true,
             "-c" | "--craft" => {
+                craft_given = true;
                 craft = match args.next().as_deref() {
                     Some("sailplane") | Some("1") => glider::Craft::Sailplane,
                     Some("hang") | Some("hangglider") | Some("2") => glider::Craft::HangGlider,
@@ -106,6 +110,7 @@ fn main() -> io::Result<()> {
     }
     if let Some(path) = shot {
         let mut app = App::new(blitter, false);
+        app.menu = None;
         if craft != glider::Craft::Sailplane {
             app.start(craft);
         }
@@ -143,7 +148,8 @@ fn main() -> io::Result<()> {
         f.buffer_mut().set_string(a.x + a.width.saturating_sub(s.len() as u16) / 2, a.y + a.height / 2, s, Style::default().fg(Color::Rgb(200, 220, 240)));
     })?;
     let mut app = App::new(blitter, releases);
-    if craft != glider::Craft::Sailplane {
+    if craft_given {
+        app.menu = None;
         app.start(craft);
     }
     if cockpit {
@@ -158,10 +164,16 @@ fn main() -> io::Result<()> {
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
     let mut last = Instant::now();
     let mut last_snap = Instant::now();
+    let mut pads = pad::Pads::new();
+    info!("pads connected {}", pads.connected());
     while !app.quit {
         let now = Instant::now();
         let dt = (now - last).as_secs_f64().min(0.1);
         last = now;
+        app.on_pad(pads.poll());
+        if app.quit {
+            break;
+        }
         app.update(dt);
         if app.moving() || app.renderer.settling() || app.help {
             terminal.draw(|f| {
@@ -197,6 +209,7 @@ fn run_bench(blitter: Blitter) -> io::Result<()> {
     use ratatui::layout::Rect;
     let t0 = Instant::now();
     let mut app = App::new(blitter, false);
+    app.menu = None;
     println!("terrain and air: {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
     let area = Rect::new(0, 0, 100, 30);
     let mut buf = Buffer::empty(area);

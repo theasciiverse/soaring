@@ -212,10 +212,26 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   and reflection of the mountains, haze by distance and height, cumulus;
   rings and the glider drawn against the depth; Calm's passes; ASCII
   City's six blitters (`blit.rs`, `glyphs.rs`, `octants.rs`, copied).
-- `app.rs`: keys (arrows or WASD, b brakes, l auto-level, i swap pitch,
+- `app.rs`: the start menu (four flights, then settings: stick
+  direction, auto-level, view, drawing; help, quit) over a camera circling
+  the craft, set beside the panel; the pause menu on Esc, q or Start (fly
+  on, fly again, another flight, the settings); pad buttons by place (A
+  parachute or again, Y view, X again, shoulders and triggers airbrakes);
+  keys (arrows or WASD, b brakes, l auto-level, i swap pitch,
   v chase or cockpit, n characters, space pause, r again, h help), held
   keys by release events or the 0.32 s rule, the HUD (height, speed,
   vario, rings, time, next ring, wind, vario tape), session logging.
+- `pad.rs`: game pads and joysticks. Linux reads `/dev/input/js*` with
+  its own code (libc ioctls for the axis and button maps): those are
+  world-readable where the event devices are not (David's 8BitDo SF30 Pro
+  on beast: event25 root:input only, js3 readable), and gilrs on Linux
+  reads only event devices and links libudev, which the static build
+  cannot. Tablets and 3D mice also make js devices; they are skipped by
+  their ABS_MISC. Pads that pass for an Xbox One S over Bluetooth
+  (045e:02e0, as the 8BitDo does in its Android mode) send plain button
+  numbers 0x130 to 0x139, read in the order A B X Y LB RB View Menu (as
+  SDL's controller database has it); an axis resting at -32767 when
+  opened is an analog trigger. Windows (XInput) and macOS use gilrs 0.11.
 - Tests: `cargo test --release` checks the clouds sit over thermals and
   flies every craft's course with an autopilot: sailplane 45 of 45 rings
   and the strip in about 13 minutes, hang glider 28 of 28 and the strip,
@@ -229,7 +245,7 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
 
 Next: sound (the vario's tone above all), the clubhouse and its challenge
 board, more lands, rings and hazards (birds, power lines, rotor), wave
-lift, a better cockpit, gamepad, a ghost of the best run.
+lift, a better cockpit, a ghost of the best run.
 
 ## Not to be confused with
 

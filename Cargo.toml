@@ -15,6 +15,12 @@ crossterm = "0.28"
 log = "0.4"
 env_logger = "0.11"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

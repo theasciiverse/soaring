@@ -15,6 +15,7 @@ use crate::camera::Camera;
 use crate::course::Course;
 use crate::glider::{Controls, Craft, Glider, State};
 use crate::math::Vec3;
+use crate::pad::{Button, PadState};
 use crate::render::{Overlay, Renderer, Scene};
 use crate::terrain::Terrain;
 
@@ -25,6 +26,44 @@ enum Act {
     Faster,
     Slower,
     Brakes,
+}
+
+/// The menus: the title, where a flight is chosen, and the one a flight
+/// pauses into.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MenuKind {
+    Title,
+    Pause,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Item {
+    Resume,
+    Again,
+    Fly(Craft),
+    Choose,
+    Invert,
+    Level,
+    ViewItem,
+    Drawing,
+    Help,
+    Quit,
+}
+
+pub struct Menu {
+    pub kind: MenuKind,
+    sel: usize,
+}
+
+impl Menu {
+    fn items(&self) -> Vec<Item> {
+        let mut v = match self.kind {
+            MenuKind::Title => vec![Item::Fly(Craft::Sailplane), Item::Fly(Craft::HangGlider), Item::Fly(Craft::Paraglider), Item::Fly(Craft::Wingsuit)],
+            MenuKind::Pause => vec![Item::Resume, Item::Again, Item::Choose],
+        };
+        v.extend([Item::Invert, Item::Level, Item::ViewItem, Item::Drawing, Item::Help, Item::Quit]);
+        v
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -47,6 +86,13 @@ pub struct App {
     pub auto_level: bool,
     pub invert: bool,
     pub quit: bool,
+    pub menu: Option<Menu>,
+    /// The pads now, from the main loop.
+    pad: PadState,
+    /// A stick held up or down in a menu: which way, and when it moves on.
+    nav: Option<(i32, Instant)>,
+    /// The title's camera, circling the craft.
+    orbit: f64,
     releases: bool,
     held: HashMap<Act, Instant>,
     msg: String,
@@ -68,7 +114,7 @@ impl App {
         let course = Course::home_valley(&terrain, &mut air);
         let (pos, yaw) = course.start;
         let glider = Glider::new(Craft::Sailplane, pos, yaw);
-        let mut app = App {
+        let app = App {
             terrain,
             air,
             glider,
@@ -82,6 +128,10 @@ impl App {
             auto_level: true,
             invert: false,
             quit: false,
+            menu: Some(Menu { kind: MenuKind::Title, sel: 0 }),
+            pad: PadState::default(),
+            nav: None,
+            orbit: 0.0,
             releases,
             held: HashMap::new(),
             msg: String::new(),
@@ -91,7 +141,6 @@ impl App {
             cam_offset: Vec3::new(0.0, 4.5, -19.0),
             leg: 0,
         };
-        app.say("Off tow at 850 m over the club. Fly through the gold ring.", 6.0);
         app
     }
 
@@ -177,6 +226,16 @@ impl App {
 
     pub fn on_key(&mut self, key: KeyEvent) {
         debug!("key {:?} {:?} {:?}", key.code, key.kind, key.modifiers);
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.quit = true;
+            return;
+        }
+        if self.menu.is_some() || self.help {
+            if key.kind != KeyEventKind::Release {
+                self.menu_key(key.code);
+            }
+            return;
+        }
         if let Some(act) = self.act_of(key.code) {
             let now = Instant::now();
             match key.kind {
@@ -199,37 +258,21 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
-            KeyCode::Char('q') | KeyCode::Esc => {
-                if self.help {
-                    self.help = false;
-                } else {
-                    self.quit = true;
-                }
-            }
+            KeyCode::Char('q') | KeyCode::Esc => self.open_menu(MenuKind::Pause),
             KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::F(1) => self.help = !self.help,
             KeyCode::Char(' ') => {
                 self.paused = !self.paused;
                 info!("paused {}", self.paused);
             }
-            KeyCode::Char('v') => {
-                self.view = if self.view == View::Chase { View::Cockpit } else { View::Chase };
-                info!("view {:?}", self.view);
-            }
-            KeyCode::Char('n') => {
-                self.renderer.blitter = self.renderer.blitter.next();
-                let name = self.renderer.blitter.name();
-                info!("blitter {name}");
-                self.say(&format!("Drawn in {name}."), 2.0);
-            }
+            KeyCode::Char('v') => self.toggle_view(),
+            KeyCode::Char('n') => self.next_drawing(),
             KeyCode::Char('l') => {
-                self.auto_level = !self.auto_level;
+                self.toggle_level();
                 let s = if self.auto_level { "Wings level themselves when you let go." } else { "The bank stays where you leave it, as in a real glider." };
                 self.say(s, 3.0);
             }
             KeyCode::Char('i') => {
-                self.invert = !self.invert;
-                self.held.clear();
+                self.toggle_invert();
                 let s = if self.invert { "Up arrow: nose up, slower." } else { "Up arrow: nose down, faster (as a stick)." };
                 self.say(s, 3.0);
             }
@@ -238,24 +281,208 @@ impl App {
             KeyCode::Char('2') => self.start(Craft::HangGlider),
             KeyCode::Char('3') => self.start(Craft::Paraglider),
             KeyCode::Char('4') => self.start(Craft::Wingsuit),
-            KeyCode::Char('p') | KeyCode::Char('P') => {
-                if self.glider.deploy() {
-                    info!("canopy open");
-                    self.say("Canopy open. Steer for a flat spot and land.", 5.0);
+            KeyCode::Char('p') | KeyCode::Char('P') => self.pull(),
+            _ => {}
+        }
+    }
+
+    fn pull(&mut self) {
+        if self.glider.deploy() {
+            info!("canopy open");
+            self.say("Canopy open. Steer for a flat spot and land.", 5.0);
+        }
+    }
+
+    fn toggle_view(&mut self) {
+        self.view = if self.view == View::Chase { View::Cockpit } else { View::Chase };
+        info!("view {:?}", self.view);
+    }
+
+    fn next_drawing(&mut self) {
+        self.renderer.blitter = self.renderer.blitter.next();
+        let name = self.renderer.blitter.name();
+        info!("blitter {name}");
+        if self.menu.is_none() {
+            self.say(&format!("Drawn in {name}."), 2.0);
+        }
+    }
+
+    fn toggle_level(&mut self) {
+        self.auto_level = !self.auto_level;
+    }
+
+    fn toggle_invert(&mut self) {
+        self.invert = !self.invert;
+        self.held.clear();
+    }
+
+    pub fn open_menu(&mut self, kind: MenuKind) {
+        info!("menu {kind:?}");
+        self.held.clear();
+        self.menu = Some(Menu { kind, sel: 0 });
+    }
+
+    /// A key in a menu, or with the help showing.
+    fn menu_key(&mut self, code: KeyCode) {
+        if self.help {
+            if matches!(code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Char(' ') | KeyCode::F(1)) {
+                self.help = false;
+            }
+            return;
+        }
+        match code {
+            KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('k') => self.menu_move(-1),
+            KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('j') => self.menu_move(1),
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('a') | KeyCode::Char('d') => self.menu_change(),
+            KeyCode::Enter | KeyCode::Char(' ') => self.menu_choose(),
+            KeyCode::Esc | KeyCode::Char('q') => self.menu_back(),
+            KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::F(1) => self.help = true,
+            KeyCode::Char('1') => self.fly(Craft::Sailplane),
+            KeyCode::Char('2') => self.fly(Craft::HangGlider),
+            KeyCode::Char('3') => self.fly(Craft::Paraglider),
+            KeyCode::Char('4') => self.fly(Craft::Wingsuit),
+            _ => {}
+        }
+    }
+
+    fn menu_move(&mut self, d: i32) {
+        if let Some(m) = self.menu.as_mut() {
+            let n = m.items().len() as i32;
+            m.sel = (m.sel as i32 + d).rem_euclid(n) as usize;
+        }
+    }
+
+    fn menu_item(&self) -> Option<Item> {
+        self.menu.as_ref().map(|m| m.items()[m.sel])
+    }
+
+    /// Left or right on a setting: change it.
+    fn menu_change(&mut self) {
+        match self.menu_item() {
+            Some(Item::Invert) => self.toggle_invert(),
+            Some(Item::Level) => self.toggle_level(),
+            Some(Item::ViewItem) => self.toggle_view(),
+            Some(Item::Drawing) => self.next_drawing(),
+            _ => {}
+        }
+    }
+
+    fn menu_choose(&mut self) {
+        match self.menu_item() {
+            Some(Item::Resume) => self.menu = None,
+            Some(Item::Again) => {
+                self.menu = None;
+                self.restart();
+            }
+            Some(Item::Fly(c)) => self.fly(c),
+            Some(Item::Choose) => self.open_menu(MenuKind::Title),
+            Some(Item::Help) => self.help = true,
+            Some(Item::Quit) => self.quit = true,
+            Some(_) => self.menu_change(),
+            None => {}
+        }
+    }
+
+    fn menu_back(&mut self) {
+        match self.menu.as_ref().map(|m| m.kind) {
+            Some(MenuKind::Pause) => self.menu = None,
+            Some(MenuKind::Title) => self.quit = true,
+            None => {}
+        }
+    }
+
+    /// Leave the menu for a new flight in this craft.
+    fn fly(&mut self, craft: Craft) {
+        self.menu = None;
+        self.start(craft);
+    }
+
+    /// The pads, once a frame: menu moves and button presses here, the
+    /// stick and held buttons in update.
+    pub fn on_pad(&mut self, st: PadState) {
+        let pressed = st.pressed.clone();
+        let y = st.y;
+        self.pad = st;
+        if self.help {
+            if pressed.iter().any(|b| matches!(b, Button::South | Button::East | Button::Select | Button::Start)) {
+                self.help = false;
+            }
+            return;
+        }
+        if self.menu.is_some() {
+            // the stick moves the selection, repeating while held
+            let dir = if y < -0.6 { -1 } else if y > 0.6 { 1 } else { 0 };
+            let now = Instant::now();
+            let dpad = pressed.iter().any(|b| matches!(b, Button::Up | Button::Down));
+            match self.nav {
+                _ if dir == 0 => self.nav = None,
+                Some((d, at)) if d == dir => {
+                    if now >= at {
+                        self.menu_move(dir);
+                        self.nav = Some((dir, now + Duration::from_millis(140)));
+                    }
+                }
+                _ => {
+                    if !dpad {
+                        self.menu_move(dir);
+                    }
+                    self.nav = Some((dir, now + Duration::from_millis(380)));
                 }
             }
-            _ => {}
+            for b in pressed {
+                match b {
+                    Button::Left | Button::Right => self.menu_change(),
+                    Button::South => self.menu_choose(),
+                    Button::East | Button::Start => {
+                        if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Pause) {
+                            self.menu = None;
+                        }
+                    }
+                    Button::Select => self.help = true,
+                    _ => {}
+                }
+                if self.menu.is_none() || self.help {
+                    break;
+                }
+            }
+            return;
+        }
+        for b in pressed {
+            match b {
+                Button::Start => self.open_menu(MenuKind::Pause),
+                Button::Select => self.help = true,
+                Button::North => self.toggle_view(),
+                Button::West => self.restart(),
+                Button::South => {
+                    if self.glider.state == State::Flying {
+                        self.pull();
+                    } else {
+                        self.restart();
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
     pub fn update(&mut self, dt: f64) {
         let now = Instant::now();
         self.held.retain(|_, until| *until > now);
-        if self.paused || self.help {
+        if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Title) {
+            self.orbit += dt * 0.12;
+        }
+        if self.paused || self.help || self.menu.is_some() {
             return;
         }
         let on = |a: Act| if self.held.contains_key(&a) { 1.0 } else { 0.0 };
-        let c = Controls { roll: on(Act::RollRight) - on(Act::RollLeft), pitch: on(Act::Faster) - on(Act::Slower), auto_level: self.auto_level, brakes: on(Act::Brakes) > 0.0 };
+        // the stick forward is nose down, as in a real glider, unless swapped
+        let stick = if self.invert { self.pad.y } else { -self.pad.y };
+        let c = Controls {
+            roll: (on(Act::RollRight) - on(Act::RollLeft) + self.pad.x).clamp(-1.0, 1.0),
+            pitch: (on(Act::Faster) - on(Act::Slower) + stick).clamp(-1.0, 1.0),
+            auto_level: self.auto_level,
+            brakes: on(Act::Brakes) > 0.0 || self.pad.holds(Button::Shoulder),
+        };
         let before = self.glider.state;
         let steps = (dt / (1.0 / 120.0)).ceil().max(1.0) as usize;
         let h = dt / steps as f64;
@@ -313,6 +540,21 @@ impl App {
         let g = &self.glider;
         let f = g.forward();
         let shake = if self.paused { 0.0 } else { g.shake * 0.35 * ((self.time * 23.0).sin() + (self.time * 17.0).cos()) };
+        if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Title) {
+            // circle the craft, slowly
+            let a = g.yaw + 2.4 + self.orbit;
+            let r = if g.craft == Craft::Sailplane { 34.0 } else { 18.0 };
+            let mut pos = g.pos + Vec3::new(a.sin() * r, r * 0.22, a.cos() * r);
+            let ground = self.terrain.height(pos.x, pos.z);
+            if pos.y < ground + 3.0 {
+                pos.y = ground + 3.0;
+            }
+            let d = Vec3::new(wrap_delta(pos.x, g.pos.x), g.pos.y - pos.y, wrap_delta(pos.z, g.pos.z));
+            // look past it, so it sits beside the menu rather than behind it
+            let k: f64 = 0.36;
+            let dir = Vec3::new(d.x * k.cos() - d.z * k.sin(), d.y, d.x * k.sin() + d.z * k.cos());
+            return Camera::new(pos, dir, 0.0, 62.0);
+        }
         match self.view {
             View::Chase => {
                 let mut pos = g.pos + self.cam_offset;
@@ -335,15 +577,22 @@ impl App {
     }
 
     pub fn moving(&self) -> bool {
-        !self.paused && !self.help && !matches!(self.glider.state, State::Crashed(_)) && !(self.glider.state == State::Landed && self.glider.v <= 0.0)
+        self.menu.is_some()
+            || !self.paused && !self.help && !matches!(self.glider.state, State::Crashed(_)) && !(self.glider.state == State::Landed && self.glider.v <= 0.0)
     }
 
     pub fn draw(&mut self, buf: &mut Buffer, area: Rect) {
         let cam = self.camera();
         let scene = Scene { terrain: &self.terrain, air: &self.air, sun: self.sun, time: self.time };
-        let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase).then_some(&self.glider) };
+        let title = self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Title);
+        let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase || title).then_some(&self.glider) };
         self.renderer.draw(buf, area, &scene, &cam, &ov);
-        self.hud(buf, area);
+        if !title {
+            self.hud(buf, area);
+        }
+        if self.menu.is_some() && !self.help {
+            self.draw_menu(buf, area);
+        }
         if self.help {
             help(buf, area);
         }
@@ -458,7 +707,11 @@ impl App {
             let from = (-w.x).atan2(-w.z) - g.yaw;
             line.push_str(&format!("  Wind {:.0} km/h from {} ", w.mag() * 3.6, arrow8(from)));
             buf.set_string(area.x, y, &line, bar);
-            let keys = " ←→ bank  ↑↓ speed  b brakes  v view  h help ";
+            let keys = match g.craft {
+                Craft::Sailplane => " ←→ bank  ↑↓ speed  b brakes  v view  Esc menu ",
+                Craft::Wingsuit => " ←→ bank  ↑↓ speed  p parachute  v view  Esc menu ",
+                _ => " ←→ bank  ↑↓ speed  v view  Esc menu ",
+            };
             let kx = area.right().saturating_sub(keys.chars().count() as u16);
             if kx > area.x + line.chars().count() as u16 {
                 buf.set_string(kx, y, keys, dim);
@@ -472,7 +725,7 @@ impl App {
             let x = area.x + area.width.saturating_sub(w) / 2;
             buf.set_string(x, area.y + 2, &s, Style::default().bg(Color::Rgb(10, 20, 30)).fg(Color::Rgb(255, 225, 140)).add_modifier(Modifier::BOLD));
         }
-        if self.paused && !self.help {
+        if self.paused && !self.help && self.menu.is_none() {
             let s = " PAUSED: space to fly on ";
             let x = area.x + area.width.saturating_sub(s.len() as u16) / 2;
             buf.set_string(x, area.y + area.height / 2, s, Style::default().bg(Color::Rgb(10, 20, 30)).fg(Color::White).add_modifier(Modifier::BOLD));
@@ -492,6 +745,90 @@ impl App {
                     c.set_char(ch).set_style(Style::default().fg(col).bg(Color::Rgb(8, 14, 22)));
                 }
             }
+        }
+    }
+
+    fn label(&self, it: Item) -> (String, &'static str) {
+        let on_off = |b: bool, a: &str, z: &str| if b { a.to_string() } else { z.to_string() };
+        match it {
+            Item::Resume => ("Fly on".into(), "Back to the flight."),
+            Item::Again => ("Fly again".into(), "This flight again, from the start."),
+            Item::Choose => ("Another flight".into(), "Back to the start, to choose a craft and a flight."),
+            Item::Fly(Craft::Sailplane) => ("Sailplane".into(), "Off tow over the club: ridge, thermals and the glide home to the strip."),
+            Item::Fly(Craft::HangGlider) => ("Hang glider".into(), "Off the hill into the wind, along the face, up in a thermal, home."),
+            Item::Fly(Craft::Paraglider) => ("Paraglider".into(), "Off the hill into the wind, along the face, up in a thermal, home."),
+            Item::Fly(_) => ("Wingsuit".into(), "Jump from the summit down the slot canyon at 200 km/h, then pull."),
+            Item::Invert => (format!("Up on the stick   {}", on_off(self.invert, "nose up", "nose down")), "Up (arrow, w or stick) pushes the nose down and speeds up, as a real stick. Or the other way."),
+            Item::Level => (format!("Wings             {}", on_off(self.auto_level, "level by themselves", "stay banked")), "Let go of a turn and the wings level, or they stay where you left them, as in a real glider."),
+            Item::ViewItem => (format!("View              {}", if self.view == View::Chase { "chase" } else { "cockpit" }), "From behind the craft, or from its seat."),
+            Item::Drawing => (format!("Drawing           {}", self.renderer.blitter.name()), "The characters the picture is drawn in. The best your terminal shows is picked at the start."),
+            Item::Help => ("Keys and pad".into(), "How to fly, on the keys and on a game pad."),
+            Item::Quit => ("Quit".into(), "Back to the terminal."),
+        }
+    }
+
+    fn draw_menu(&self, buf: &mut Buffer, area: Rect) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let items = m.items();
+        let labels: Vec<(String, &str)> = items.iter().map(|&it| self.label(it)).collect();
+        let w = (labels.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0) as u16 + 10).max(40).min(area.width);
+        // a gap before the settings, and before help and quit
+        let gaps = |i: usize| -> u16 {
+            let first_setting = items.iter().position(|it| *it == Item::Invert).unwrap_or(0);
+            (i >= first_setting) as u16 + (i >= first_setting + 4) as u16
+        };
+        let h = (items.len() as u16 + gaps(items.len()) + 5).min(area.height);
+        let x0 = area.x + area.width.saturating_sub(w) / 2;
+        let y0 = area.y + area.height.saturating_sub(h) / 2;
+        let st = Style::default().bg(Color::Rgb(10, 18, 28)).fg(Color::Rgb(205, 215, 225));
+        for y in y0..(y0 + h).min(area.bottom()) {
+            for x in x0..(x0 + w).min(area.right()) {
+                if let Some(c) = buf.cell_mut(Position::new(x, y)) {
+                    c.set_char(' ').set_style(st);
+                }
+            }
+        }
+        let heading = match m.kind {
+            MenuKind::Title => "SOARING",
+            MenuKind::Pause => "PAUSED",
+        };
+        let gold = st.fg(Color::Rgb(255, 210, 120)).add_modifier(Modifier::BOLD);
+        buf.set_string(x0 + (w.saturating_sub(heading.len() as u16)) / 2, y0 + 1, heading, gold);
+        if m.kind == MenuKind::Title {
+            let sub = "No engine: only height, and the air.";
+            buf.set_string(x0 + (w.saturating_sub(sub.len() as u16)) / 2, y0 + 2, sub, st.fg(Color::Rgb(140, 160, 180)));
+        }
+        let top = y0 + 4;
+        for (i, (l, _)) in labels.iter().enumerate() {
+            let y = top + i as u16 + gaps(i);
+            if y >= area.bottom().saturating_sub(1) {
+                break;
+            }
+            let selected = i == m.sel;
+            let line = format!("{} {}", if selected { '▶' } else { ' ' }, l);
+            let style = if selected { st.bg(Color::Rgb(40, 70, 100)).fg(Color::White).add_modifier(Modifier::BOLD) } else { st };
+            if selected {
+                for x in x0 + 2..x0 + w - 2 {
+                    if let Some(c) = buf.cell_mut(Position::new(x, y)) {
+                        c.set_char(' ').set_style(style);
+                    }
+                }
+            }
+            buf.set_string(x0 + 3, y, &line, style);
+        }
+        // what the chosen line does, under the panel
+        let desc = labels[m.sel].1;
+        let dy = y0 + h;
+        if dy + 1 < area.bottom() {
+            let s = format!(" {desc} ");
+            let dw = s.chars().count() as u16;
+            let dx = area.x + area.width.saturating_sub(dw) / 2;
+            buf.set_string(dx.max(area.x), dy + 1, &s, Style::default().bg(Color::Rgb(10, 20, 30)).fg(Color::Rgb(255, 225, 140)));
+        }
+        let hint = " ↑↓ choose  Enter or A go  ←→ change  Esc back ";
+        if area.height > 3 {
+            let hx = area.x + area.width.saturating_sub(hint.chars().count() as u16) / 2;
+            buf.set_string(hx, area.bottom() - 1, hint, Style::default().bg(Color::Rgb(8, 14, 22)).fg(Color::Rgb(120, 135, 150)));
         }
     }
 }
@@ -515,18 +852,20 @@ fn help(buf: &mut Buffer, area: Rect) {
         "No engine: only height, and the air. Find rising air,",
         "climb in it, and spend the height to get somewhere.",
         "",
-        "  ← → or A D   bank and turn",
-        "  ↑ ↓ or W S   nose down (faster) / nose up (slower)",
-        "  b (hold)     airbrakes (sailplane): lose height, and land",
-        "  i            swap ↑ and ↓",
-        "  l            wings level by themselves, or stay banked",
-        "  v            chase view or cockpit",
-        "  n            ASCII, octants, sextants, quadrants, half blocks, braille",
-        "  p            pull the parachute (wingsuit)",
-        "  1 2 3 4      sailplane, hang glider, paraglider, wingsuit",
-        "  space        pause",
-        "  r            fly again",
-        "  q or Esc     quit",
+        "  Keys                  Game pad",
+        "  ← → or A D            stick or d-pad left, right   bank and turn",
+        "  ↑ ↓ or W S            stick or d-pad up, down      nose down, faster / up, slower",
+        "  b (hold)              shoulders or triggers        airbrakes (sailplane)",
+        "  p                     bottom button (A)            pull the parachute (wingsuit)",
+        "  v                     top button (Y)               chase view or cockpit",
+        "  r                     left button (X)              fly again",
+        "  Esc or q              Start                        the menu",
+        "  h                     Select                       this help",
+        "  i                                                  swap up and down",
+        "  l                                                  wings level by themselves, or not",
+        "  n                                                  how the picture is drawn",
+        "  1 2 3 4                                            sailplane, hang glider, paraglider, wingsuit",
+        "  space                                              pause",
         "",
         "Rising air: under the cumulus clouds (thermals; circle",
         "in them), and where the wind meets a slope (fly along",
