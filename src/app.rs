@@ -17,6 +17,7 @@ use crate::glider::{Controls, Craft, Glider, State};
 use crate::math::Vec3;
 use crate::pad::{Button, PadState};
 use crate::render::{Overlay, Renderer, Scene};
+use crate::score::{self, Ending, Outcome, Progress, Score};
 use crate::terrain::Terrain;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -34,6 +35,8 @@ enum Act {
 pub enum MenuKind {
     Title,
     Pause,
+    /// The flight scored, after a landing or a crash.
+    Results,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -45,6 +48,7 @@ enum Item {
     Invert,
     Level,
     ViewItem,
+    MapItem,
     Drawing,
     Help,
     Quit,
@@ -60,8 +64,9 @@ impl Menu {
         let mut v = match self.kind {
             MenuKind::Title => vec![Item::Fly(Craft::Sailplane), Item::Fly(Craft::HangGlider), Item::Fly(Craft::Paraglider), Item::Fly(Craft::Wingsuit)],
             MenuKind::Pause => vec![Item::Resume, Item::Again, Item::Choose],
+            MenuKind::Results => return vec![Item::Again, Item::Choose, Item::Quit],
         };
-        v.extend([Item::Invert, Item::Level, Item::ViewItem, Item::Drawing, Item::Help, Item::Quit]);
+        v.extend([Item::Invert, Item::Level, Item::ViewItem, Item::MapItem, Item::Drawing, Item::Help, Item::Quit]);
         v
     }
 }
@@ -85,6 +90,8 @@ pub struct App {
     pub help: bool,
     pub auto_level: bool,
     pub invert: bool,
+    /// The small map in the corner.
+    pub map: bool,
     pub quit: bool,
     pub menu: Option<Menu>,
     /// The pads now, from the main loop.
@@ -93,6 +100,15 @@ pub struct App {
     nav: Option<(i32, Instant)>,
     /// The title's camera, circling the craft.
     orbit: f64,
+    pub score: Score,
+    /// The bests and the settings; saved only when it has a file (the
+    /// game itself, not the tests).
+    pub progress: Progress,
+    outcome: Option<Outcome>,
+    /// When the flight ended, to show the results a moment later.
+    ended: Option<Instant>,
+    /// Time of the last ring (the wingsuit's time is to there).
+    last_ring_at: f64,
     releases: bool,
     held: HashMap<Act, Instant>,
     msg: String,
@@ -127,11 +143,17 @@ impl App {
             help: false,
             auto_level: true,
             invert: false,
+            map: true,
             quit: false,
             menu: Some(Menu { kind: MenuKind::Title, sel: 0 }),
             pad: PadState::default(),
             nav: None,
             orbit: 0.0,
+            score: Score::default(),
+            progress: Progress::default(),
+            outcome: None,
+            ended: None,
+            last_ring_at: 0.0,
             releases,
             held: HashMap::new(),
             msg: String::new(),
@@ -180,6 +202,10 @@ impl App {
         self.course_start = 0.0;
         self.finished = None;
         self.leg = 0;
+        self.score = Score::default();
+        self.outcome = None;
+        self.ended = None;
+        self.last_ring_at = 0.0;
         self.paused = false;
         self.held.clear();
         self.renderer = Renderer::new(self.renderer.blitter);
@@ -282,8 +308,86 @@ impl App {
             KeyCode::Char('3') => self.start(Craft::Paraglider),
             KeyCode::Char('4') => self.start(Craft::Wingsuit),
             KeyCode::Char('p') | KeyCode::Char('P') => self.pull(),
+            KeyCode::Char('m') | KeyCode::Char('M') => self.toggle_map(),
             _ => {}
         }
+    }
+
+    /// How close the rock is: the height above the ground, or the
+    /// distance to a wall either side, whichever is nearer.
+    fn clearance(&self) -> f64 {
+        let g = &self.glider;
+        let t = &self.terrain;
+        let right = Vec3::new(g.yaw.cos(), 0.0, -g.yaw.sin());
+        let mut c = g.agl(t);
+        for side in [-1.0, 1.0] {
+            for d in [6.0, 12.0, 20.0, 30.0, 45.0, 60.0] {
+                let p = g.pos + right * (side * d);
+                if t.height(p.x, p.z) > g.pos.y - 3.0 {
+                    c = c.min(d);
+                    break;
+                }
+            }
+        }
+        c
+    }
+
+    /// Score the flight that just ended, and file it.
+    fn end_flight(&mut self) {
+        let g = &self.glider;
+        let wingsuit = self.chosen() == Craft::Wingsuit;
+        let crashed = match g.state {
+            State::Crashed(why) => Some(why),
+            _ => None,
+        };
+        let from_mark = self.course.mark.map_or(0.0, |m| (wrap_delta(m.x, g.pos.x).powi(2) + wrap_delta(m.z, g.pos.z).powi(2)).sqrt());
+        let e = Ending {
+            craft: self.chosen(),
+            rings: self.course.next,
+            of: self.course.rings.len(),
+            missed: self.course.missed,
+            bonus_of: self.course.bonus.len(),
+            time: if wingsuit { self.last_ring_at } else { self.time - self.course_start },
+            crashed,
+            on_strip: g.on_airfield(),
+            from_mark,
+            sink: g.touchdown,
+        };
+        let mut o = score::outcome(&self.score, &e);
+        self.progress.record(self.chosen(), &mut o);
+        info!("flight over: {} points, {} stars, new best {}", o.total, o.stars, o.new_best);
+        self.outcome = Some(o);
+        self.ended = Some(Instant::now());
+    }
+
+    /// Settings from the saved file, if there are any.
+    pub fn load_settings(&mut self) {
+        let p = &self.progress;
+        if let Some(v) = p.get("set.invert") {
+            self.invert = v == "1";
+        }
+        if let Some(v) = p.get("set.level") {
+            self.auto_level = v == "1";
+        }
+        if let Some(v) = p.get("set.view") {
+            self.view = if v == "cockpit" { View::Cockpit } else { View::Chase };
+        }
+        if let Some(v) = p.get("set.map") {
+            self.map = v == "1";
+        }
+        if let Some(b) = p.get("set.drawing").and_then(Blitter::parse) {
+            self.renderer.blitter = b;
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let b = |v: bool| if v { "1" } else { "0" };
+        self.progress.set("set.invert", b(self.invert));
+        self.progress.set("set.level", b(self.auto_level));
+        self.progress.set("set.view", if self.view == View::Cockpit { "cockpit" } else { "chase" });
+        self.progress.set("set.drawing", self.renderer.blitter.short());
+        self.progress.set("set.map", b(self.map));
+        self.progress.save();
     }
 
     fn pull(&mut self) {
@@ -296,12 +400,14 @@ impl App {
     fn toggle_view(&mut self) {
         self.view = if self.view == View::Chase { View::Cockpit } else { View::Chase };
         info!("view {:?}", self.view);
+        self.save_settings();
     }
 
     fn next_drawing(&mut self) {
         self.renderer.blitter = self.renderer.blitter.next();
         let name = self.renderer.blitter.name();
         info!("blitter {name}");
+        self.save_settings();
         if self.menu.is_none() {
             self.say(&format!("Drawn in {name}."), 2.0);
         }
@@ -309,11 +415,13 @@ impl App {
 
     fn toggle_level(&mut self) {
         self.auto_level = !self.auto_level;
+        self.save_settings();
     }
 
     fn toggle_invert(&mut self) {
         self.invert = !self.invert;
         self.held.clear();
+        self.save_settings();
     }
 
     pub fn open_menu(&mut self, kind: MenuKind) {
@@ -363,8 +471,14 @@ impl App {
             Some(Item::Level) => self.toggle_level(),
             Some(Item::ViewItem) => self.toggle_view(),
             Some(Item::Drawing) => self.next_drawing(),
+            Some(Item::MapItem) => self.toggle_map(),
             _ => {}
         }
+    }
+
+    fn toggle_map(&mut self) {
+        self.map = !self.map;
+        self.save_settings();
     }
 
     fn menu_choose(&mut self) {
@@ -386,6 +500,7 @@ impl App {
     fn menu_back(&mut self) {
         match self.menu.as_ref().map(|m| m.kind) {
             Some(MenuKind::Pause) => self.menu = None,
+            Some(MenuKind::Results) => self.open_menu(MenuKind::Title),
             Some(MenuKind::Title) => self.quit = true,
             None => {}
         }
@@ -468,6 +583,10 @@ impl App {
         if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Title) {
             self.orbit += dt * 0.12;
         }
+        if self.menu.is_none() && self.ended.is_some_and(|t| t.elapsed() > Duration::from_millis(2500)) {
+            self.ended = None;
+            self.open_menu(MenuKind::Results);
+        }
         if self.paused || self.help || self.menu.is_some() {
             return;
         }
@@ -488,7 +607,17 @@ impl App {
             let p0 = self.glider.pos;
             self.glider.update(h, &c, &self.air, &self.terrain, self.time);
             self.time += h;
+            if self.course.check_bonus(p0, self.glider.pos) {
+                self.score.bonus_ring();
+            }
+            if self.glider.craft == Craft::Wingsuit && self.glider.state == State::Flying {
+                let c = self.clearance();
+                self.score.near(c, h);
+            }
+            let missed = self.course.missed;
             if self.course.check(p0, self.glider.pos) {
+                self.score.ring(self.course.missed - missed);
+                self.last_ring_at = self.time;
                 let n = self.course.next;
                 info!("ring {} of {} at {:.1} s", n, self.course.rings.len(), self.time - self.course_start);
                 if let Some(r) = self.course.rings.get(n) {
@@ -521,6 +650,9 @@ impl App {
                 }
                 State::Crashed(why) => self.say(&format!("{why} r to fly again."), 30.0),
                 State::Flying => {}
+            }
+            if self.glider.state != State::Flying {
+                self.end_flight();
             }
         }
         // the chase camera swings behind, a little late
@@ -586,6 +718,9 @@ impl App {
         let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase || title).then_some(&self.glider) };
         self.renderer.draw(buf, area, &scene, &cam, &ov);
         if !title {
+            if self.map {
+                self.minimap(buf, area);
+            }
             self.hud(buf, area);
         }
         if self.menu.is_some() && !self.help {
@@ -642,6 +777,99 @@ impl App {
         );
     }
 
+    /// A small north-up map in the bottom left corner: the land shaded by
+    /// height, the strip, the next rings and bonus rings, and the craft.
+    fn minimap(&self, buf: &mut Buffer, area: Rect) {
+        use crate::terrain::{SNOW, WATER};
+        if area.width < 50 || area.height < 16 {
+            return;
+        }
+        let g = &self.glider;
+        let w = (area.width / 4).clamp(18, 32);
+        let h = (w * 10 / 24).max(7);
+        let x0 = area.x;
+        let y0 = area.bottom().saturating_sub(h + 1);
+        // metres a pixel: 4 km across, the wingsuit's gorge closer in
+        let across = if self.chosen() == Craft::Wingsuit { 2400.0 } else { 4000.0 };
+        let s = across / w as f64;
+        let t = &self.terrain;
+        let sun = self.sun;
+        let colour = |px: f64, pz: f64| -> (u8, u8, u8) {
+            let (x, z) = (g.pos.x + px, g.pos.z + pz);
+            let ht = t.height(x, z);
+            if ht < WATER + 0.5 {
+                return (40, 85, 140);
+            }
+            if crate::terrain::on_strip(x, z, 0.0) {
+                return (200, 205, 190);
+            }
+            let base: (f64, f64, f64) = if ht > SNOW {
+                (235.0, 240.0, 245.0)
+            } else if ht > 1500.0 {
+                (130.0, 125.0, 120.0)
+            } else if ht > 900.0 {
+                (165.0, 150.0, 95.0)
+            } else {
+                (95.0, 140.0, 70.0)
+            };
+            let light = (t.normal(x, z).dot(sun) * 0.8 + 0.35).clamp(0.3, 1.2);
+            ((base.0 * light).min(255.0) as u8, (base.1 * light).min(255.0) as u8, (base.2 * light).min(255.0) as u8)
+        };
+        // two pixels a cell, upper and lower half
+        let px_of = |i: u16| (i as f64 + 0.5 - w as f64 / 2.0) * s;
+        let rows = 2 * h;
+        let pz_row = |r: u16| ((rows as f64) / 2.0 - (r as f64 + 0.5)) * s;
+        for j in 0..h {
+            for i in 0..w {
+                let px = px_of(i);
+                let up = colour(px, pz_row(2 * j));
+                let dn = colour(px, pz_row(2 * j + 1));
+                if let Some(c) = buf.cell_mut(Position::new(x0 + i, y0 + j)) {
+                    c.set_char('▀').set_style(Style::default().fg(Color::Rgb(up.0, up.1, up.2)).bg(Color::Rgb(dn.0, dn.1, dn.2)));
+                }
+            }
+        }
+        // a mark on the map: world point to cell, if it is on it
+        // (pinned to the edge, toward it, when `pin` and it is off the map)
+        let cell = |p: Vec3, pin: bool| -> Option<(u16, u16)> {
+            let (mut ex, mut ez) = (wrap_delta(g.pos.x, p.x) / s, -wrap_delta(g.pos.z, p.z) / s);
+            let (hw, hh) = (w as f64 / 2.0 - 0.5, rows as f64 / 2.0 - 1.0);
+            let k = (ex.abs() / hw).max(ez.abs() / hh);
+            if k > 1.0 {
+                if !pin {
+                    return None;
+                }
+                ex /= k;
+                ez /= k;
+            }
+            Some((x0 + (ex + w as f64 / 2.0) as u16, y0 + ((ez + rows as f64 / 2.0) / 2.0) as u16))
+        };
+        let put = |buf: &mut Buffer, p: Vec3, ch: char, col: Color| {
+            if let Some((x, y)) = cell(p, ch == '◆') {
+                if let Some(c) = buf.cell_mut(Position::new(x, y)) {
+                    c.set_char(ch).set_style(Style::default().fg(col).bg(Color::Rgb(20, 28, 36)).add_modifier(Modifier::BOLD));
+                }
+            }
+        };
+        for (j, r) in self.course.bonus.iter().enumerate() {
+            if !self.course.bonus_got[j] {
+                put(buf, r.c, '•', Color::Rgb(90, 190, 255));
+            }
+        }
+        for (k, r) in self.course.rings.iter().enumerate().skip(self.course.next).take(6).rev() {
+            if k == self.course.next {
+                put(buf, r.c, '◆', Color::Rgb(255, 200, 60));
+            } else {
+                put(buf, r.c, '·', Color::Rgb(235, 235, 235));
+            }
+        }
+        if let (true, Some(m)) = (self.course.done(), self.course.mark) {
+            put(buf, m, '✚', Color::Rgb(255, 90, 70));
+        }
+        put(buf, g.pos, arrow8(g.yaw), Color::Rgb(255, 255, 255));
+        buf.set_string(x0, y0, "N", Style::default().fg(Color::White).bg(Color::Rgb(20, 28, 36)).add_modifier(Modifier::BOLD));
+    }
+
     fn hud(&self, buf: &mut Buffer, area: Rect) {
         let g = &self.glider;
         let bar = Style::default().bg(Color::Rgb(8, 14, 22)).fg(Color::Rgb(200, 210, 220));
@@ -676,13 +904,18 @@ impl App {
             put(buf, " BRAKES ", Style::default().bg(Color::Rgb(160, 110, 20)).fg(Color::Black).add_modifier(Modifier::BOLD));
             put(buf, " ", bar);
         }
+        if g.craft == Craft::Wingsuit && g.state == State::Flying && self.clearance() < 60.0 {
+            put(buf, " PROXIMITY ", Style::default().bg(Color::Rgb(200, 60, 160)).fg(Color::White).add_modifier(Modifier::BOLD));
+            put(buf, " ", bar);
+        }
         if g.stalled && g.state == State::Flying {
             put(buf, " STALL ", Style::default().bg(Color::Red).fg(Color::White).add_modifier(Modifier::BOLD));
         }
         let elapsed = self.finished.unwrap_or(self.time - self.course_start);
         let got = self.course.next.min(self.course.rings.len()) - self.course.missed;
         let missed = if self.course.missed > 0 { format!(" ({} missed)", self.course.missed) } else { String::new() };
-        let right = format!("Rings {}/{}{}  {}  ", got, self.course.rings.len(), missed, clock(elapsed));
+        let streak = if self.score.streak >= 2 { format!(" x{:.1}", self.score.mult()) } else { String::new() };
+        let right = format!("{:.0}{streak}  Rings {}/{}{}  {}  ", self.score.total(), got, self.course.rings.len(), missed, clock(elapsed));
         let rx = area.right().saturating_sub(right.chars().count() as u16);
         buf.set_string(rx, area.y, &right, bright);
 
@@ -723,6 +956,15 @@ impl App {
             let x = area.x + area.width.saturating_sub(w) / 2;
             buf.set_string(x, area.y + 2, &s, Style::default().bg(Color::Rgb(10, 20, 30)).fg(Color::Rgb(255, 225, 140)).add_modifier(Modifier::BOLD));
         }
+        // points as they come, under the message line
+        if let Some((s, until)) = &self.score.popup {
+            if Instant::now() < *until && area.height > 8 {
+                let s = format!(" {s} ");
+                let w = s.chars().count() as u16;
+                let x = area.x + area.width.saturating_sub(w) / 2;
+                buf.set_string(x, area.y + 4, &s, Style::default().bg(Color::Rgb(10, 30, 16)).fg(Color::Rgb(130, 255, 150)).add_modifier(Modifier::BOLD));
+            }
+        }
         if self.paused && !self.help && self.menu.is_none() {
             let s = " PAUSED: space to fly on ";
             let x = area.x + area.width.saturating_sub(s.len() as u16) / 2;
@@ -746,19 +988,107 @@ impl App {
         }
     }
 
+    /// A flight's line in the title menu: its name, the stars won, and
+    /// the best score.
+    fn fly_label(&self, name: &str, craft: Craft) -> String {
+        let n = self.progress.stars(craft) as usize;
+        let stars: String = "★".repeat(n) + &"☆".repeat(3 - n);
+        let best = self.progress.best(craft).map_or(String::new(), |b| format!("  best {b}"));
+        format!("{name:<18}{stars}{best}")
+    }
+
+    /// The scored flight: what each thing earned, the stars and what they
+    /// ask, and what next.
+    fn draw_results(&self, buf: &mut Buffer, area: Rect, m: &Menu) {
+        let Some(o) = self.outcome.as_ref() else { return };
+        let st = Style::default().bg(Color::Rgb(10, 18, 28)).fg(Color::Rgb(205, 215, 225));
+        let dim = st.fg(Color::Rgb(130, 145, 160));
+        let gold = st.fg(Color::Rgb(255, 210, 120)).add_modifier(Modifier::BOLD);
+        let green = st.fg(Color::Rgb(110, 230, 130));
+        let items = m.items();
+        let w: u16 = 62.min(area.width);
+        let h: u16 = (o.lines.len() + o.asks.len() + items.len() + 11) as u16;
+        let h = h.min(area.height);
+        let x0 = area.x + area.width.saturating_sub(w) / 2;
+        let y0 = area.y + area.height.saturating_sub(h) / 2;
+        for y in y0..(y0 + h).min(area.bottom()) {
+            for x in x0..(x0 + w).min(area.right()) {
+                if let Some(c) = buf.cell_mut(Position::new(x, y)) {
+                    c.set_char(' ').set_style(st);
+                }
+            }
+        }
+        let centre = |buf: &mut Buffer, y: u16, s: &str, style: Style| {
+            if y < area.bottom() {
+                let n = s.chars().count() as u16;
+                buf.set_string(x0 + w.saturating_sub(n) / 2, y, s, style);
+            }
+        };
+        centre(buf, y0 + 1, o.title, gold);
+        let n = o.stars as usize;
+        let stars: String = ["★"; 3].iter().enumerate().map(|(i, _)| if i < n { "★ " } else { "☆ " }).collect();
+        centre(buf, y0 + 2, stars.trim_end(), gold);
+        let mut y = y0 + 4;
+        for (label, pts) in &o.lines {
+            if y >= area.bottom() {
+                break;
+            }
+            buf.set_string(x0 + 3, y, label, st);
+            let p = format!("{pts:>6}");
+            buf.set_string(x0 + w - 3 - p.len() as u16, y, &p, st);
+            y += 1;
+        }
+        if y < area.bottom() {
+            buf.set_string(x0 + 3, y, "Total", gold);
+            let p = format!("{:>6}", o.total);
+            buf.set_string(x0 + w - 3 - p.len() as u16, y, &p, gold);
+        }
+        y += 1;
+        let best = if o.new_best { "New best!".to_string() } else { o.best.map_or(String::new(), |b| format!("Best {b}")) };
+        centre(buf, y, &best, if o.new_best { green.add_modifier(Modifier::BOLD) } else { dim });
+        y += 2;
+        for (i, (ask, ok)) in o.asks.iter().enumerate() {
+            if y >= area.bottom() {
+                break;
+            }
+            let mark = if *ok { '★' } else { '☆' };
+            buf.set_string(x0 + 3, y, format!("{mark} {}. {ask}", i + 1), if *ok { green } else { dim });
+            y += 1;
+        }
+        y += 1;
+        for (i, it) in items.iter().enumerate() {
+            if y >= area.bottom() {
+                break;
+            }
+            let (l, _) = self.label(*it);
+            let selected = i == m.sel;
+            let style = if selected { st.bg(Color::Rgb(40, 70, 100)).fg(Color::White).add_modifier(Modifier::BOLD) } else { st };
+            if selected {
+                for x in x0 + 2..x0 + w - 2 {
+                    if let Some(c) = buf.cell_mut(Position::new(x, y)) {
+                        c.set_char(' ').set_style(style);
+                    }
+                }
+            }
+            buf.set_string(x0 + 3, y, format!("{} {l}", if selected { '▶' } else { ' ' }), style);
+            y += 1;
+        }
+    }
+
     fn label(&self, it: Item) -> (String, &'static str) {
         let on_off = |b: bool, a: &str, z: &str| if b { a.to_string() } else { z.to_string() };
         match it {
             Item::Resume => ("Fly on".into(), "Back to the flight."),
             Item::Again => ("Fly again".into(), "This flight again, from the start."),
             Item::Choose => ("Another flight".into(), "Back to the start, to choose a craft and a flight."),
-            Item::Fly(Craft::Sailplane) => ("Sailplane".into(), "Off tow over the club: ridge, thermals and the glide home to the strip."),
-            Item::Fly(Craft::HangGlider) => ("Hang glider".into(), "Off the hill into the wind, along the face, up in a thermal, home."),
-            Item::Fly(Craft::Paraglider) => ("Paraglider".into(), "Off the hill into the wind, along the face, up in a thermal, home."),
-            Item::Fly(_) => ("Wingsuit".into(), "Jump from the summit down the slot canyon at 200 km/h, then pull."),
+            Item::Fly(Craft::Sailplane) => (self.fly_label("Sailplane", Craft::Sailplane), "Off tow over the club: ridge, thermals and the glide home to the strip."),
+            Item::Fly(Craft::HangGlider) => (self.fly_label("Hang glider", Craft::HangGlider), "Off the hill into the wind, along the face, up in a thermal, home."),
+            Item::Fly(Craft::Paraglider) => (self.fly_label("Paraglider", Craft::Paraglider), "Off the hill into the wind, along the face, up in a thermal, home."),
+            Item::Fly(_) => (self.fly_label("Wingsuit", Craft::Wingsuit), "Jump from the summit down the slot canyon at 200 km/h, then pull."),
             Item::Invert => (format!("Up on the stick   {}", on_off(self.invert, "nose up", "nose down")), "Up (arrow, w or stick) pushes the nose down and speeds up, as a real stick. Or the other way."),
             Item::Level => (format!("Wings             {}", on_off(self.auto_level, "level by themselves", "stay banked")), "Let go of a turn and the wings level, or they stay where you left them, as in a real glider."),
             Item::ViewItem => (format!("View              {}", if self.view == View::Chase { "chase" } else { "cockpit" }), "From behind the craft, or from its seat."),
+            Item::MapItem => (format!("Map               {}", if self.map { "on" } else { "off" }), "A small map in the corner: the land, the strip, the next rings and you (m in flight)."),
             Item::Drawing => (format!("Drawing           {}", self.renderer.blitter.name()), "The characters the picture is drawn in. The best your terminal shows is picked at the start."),
             Item::Help => ("Keys and pad".into(), "How to fly, on the keys and on a game pad."),
             Item::Quit => ("Quit".into(), "Back to the terminal."),
@@ -767,6 +1097,10 @@ impl App {
 
     fn draw_menu(&self, buf: &mut Buffer, area: Rect) {
         let Some(m) = self.menu.as_ref() else { return };
+        if m.kind == MenuKind::Results {
+            self.draw_results(buf, area, m);
+            return;
+        }
         let items = m.items();
         let labels: Vec<(String, &str)> = items.iter().map(|&it| self.label(it)).collect();
         let w = (labels.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0) as u16 + 10).max(40).min(area.width);
@@ -789,6 +1123,7 @@ impl App {
         let heading = match m.kind {
             MenuKind::Title => "SOARING",
             MenuKind::Pause => "PAUSED",
+            MenuKind::Results => "",
         };
         let gold = st.fg(Color::Rgb(255, 210, 120)).add_modifier(Modifier::BOLD);
         buf.set_string(x0 + (w.saturating_sub(heading.len() as u16)) / 2, y0 + 1, heading, gold);
@@ -862,6 +1197,7 @@ fn help(buf: &mut Buffer, area: Rect) {
         "  i                                                  swap up and down",
         "  l                                                  wings level by themselves, or not",
         "  n                                                  how the picture is drawn",
+        "  m                                                  the map in the corner",
         "  1 2 3 4                                            sailplane, hang glider, paraglider, wingsuit",
         "  space                                              pause",
         "",

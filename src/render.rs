@@ -398,22 +398,37 @@ fn disc(img: &mut [Rgb], depth: &[f32], pw: usize, ph: usize, cx: f64, cy: f64, 
 
 fn draw_rings(img: &mut [Rgb], depth: &[f32], pw: usize, ph: usize, cam: &Camera, course: &Course) {
     let focal = ph as f64 * 0.5 / cam.tan_y;
+    // the next rings (gold, then white), the bonus rings not yet got
+    // (blue), and once the rings are done the landing mark on the strip
+    let mut list: Vec<(crate::course::Ring, Rgb, f64, f64)> = Vec::new();
     for (k, ring) in course.rings.iter().enumerate().skip(course.next).take(7) {
-        let c = rel(cam, ring.c);
-        let dist = c.mag();
-        if dist > 9000.0 {
-            continue;
-        }
         let col: Rgb = match k - course.next {
             0 => [4.0, 2.6, 0.45],
             1 => [1.3, 1.4, 1.6],
             _ => [0.75, 0.8, 0.9],
         };
+        list.push((*ring, col, if k == course.next { 1.8 } else { 1.1 }, 9000.0));
+    }
+    for (j, ring) in course.bonus.iter().enumerate() {
+        if !course.bonus_got[j] {
+            list.push((*ring, [0.35, 1.6, 3.6], 1.2, 2500.0));
+        }
+    }
+    if let (true, Some(m)) = (course.done(), course.mark) {
+        let n = Vec3::new(0.0, 1.0, 0.0);
+        list.push((crate::course::Ring { c: m + Vec3::new(0.0, 0.6, 0.0), n, r: 12.0, leg: 0 }, [3.0, 3.0, 3.2], 1.0, 6000.0));
+        list.push((crate::course::Ring { c: m + Vec3::new(0.0, 0.6, 0.0), n, r: 4.0, leg: 0 }, [3.6, 0.5, 0.3], 1.4, 6000.0));
+    }
+    for (ring, col, tube, far) in list {
+        let c = rel(cam, ring.c);
+        let dist = c.mag();
+        if dist > far {
+            continue;
+        }
         let n = ring.n;
         let a = if n.y.abs() < 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
         let u = a.cross(n).normalize();
         let w = n.cross(u);
-        let tube = if k == course.next { 1.8 } else { 1.1 };
         let px_size = ring.r * focal / dist.max(1.0);
         let segs = (px_size * 1.6).clamp(16.0, 400.0) as usize;
         let mut prev: Option<(f64, f64, f64)> = None;

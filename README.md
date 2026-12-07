@@ -13,7 +13,16 @@ The start menu chooses the craft and the settings; `Esc` opens it again in
 flight. `-c sailplane|hang|para|wingsuit` skips it and flies straight away.
 Arrows or WASD bank and set the speed, `b` holds the airbrakes, `p` pulls the
 wingsuit's parachute, `v` switches between the chase view and the cockpit,
-`n` changes the characters the picture is drawn in, `h` shows every key.
+`n` changes the characters the picture is drawn in, `m` the map in the
+corner, `h` shows every key.
+
+Each flight is scored: rings (more for a streak of them, up to four times),
+blue bonus rings off the line, the wingsuit's proximity to the rock, the
+time against par, and the landing (on the strip, near the mark, gently).
+One to three stars for how it went, each with its own ask; the best score
+and the stars are kept with the settings in `progress.txt` in the data
+folder (`~/.local/share/soaring`, `%APPDATA%\soaring`,
+`~/Library/Application Support/soaring`).
 
 A game pad or joystick flies too: the stick or d-pad banks and sets the
 speed, the shoulders and triggers hold the airbrakes, the bottom button pulls

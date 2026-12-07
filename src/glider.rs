@@ -118,6 +118,8 @@ pub struct Glider {
     /// A small shake from rough air, for the view.
     pub shake: f64,
     pub brakes: bool,
+    /// How fast it was coming down when it touched, m/s.
+    pub touchdown: f64,
 }
 
 impl Glider {
@@ -125,7 +127,7 @@ impl Glider {
         let v = craft.spec().v_trim;
         // a wingsuit exit starts slow and dives for speed
         let (v, target_v) = if craft == Craft::Wingsuit { (32.0, 58.0) } else { (v, v) };
-        let mut g = Glider { craft, pos, yaw, bank: 0.0, v, target_v, roll_vel: 0.0, acc: 0.0, vario: 0.0, gamma: 0.0, pitch: 0.0, stalled: false, stall_depth: 0.0, state: State::Flying, ground_speed: v, distance: 0.0, shake: 0.0, brakes: false };
+        let mut g = Glider { craft, pos, yaw, bank: 0.0, v, target_v, roll_vel: 0.0, acc: 0.0, vario: 0.0, gamma: 0.0, pitch: 0.0, stalled: false, stall_depth: 0.0, state: State::Flying, ground_speed: v, distance: 0.0, shake: 0.0, brakes: false, touchdown: 0.0 };
         g.pitch = g.alpha();
         g
     }
@@ -325,6 +327,7 @@ impl Glider {
             }
             let n = t.normal(self.pos.x, self.pos.z);
             let sink_now = -(climb + energy_dh / dt.max(1e-6));
+            self.touchdown = sink_now.max(0.0);
             if self.craft == Craft::Wingsuit {
                 self.state = State::Crashed("Too close: the mountain won.");
             } else if self.craft == Craft::Paraglider || self.craft == Craft::HangGlider {

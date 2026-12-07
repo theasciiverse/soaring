@@ -9,6 +9,7 @@ mod math;
 mod octants;
 mod pad;
 mod render;
+mod score;
 mod terrain;
 
 use std::io;
@@ -55,6 +56,7 @@ fn restore() {
 fn main() -> io::Result<()> {
     env_logger::init();
     let mut blitter = blit::best_for_terminal();
+    let mut blitter_given = false;
     let mut bench = false;
     let mut shot: Option<String> = None;
     let mut cockpit = false;
@@ -75,7 +77,10 @@ fn main() -> io::Result<()> {
             "-r" | "--renderer" => {
                 let v = args.next().unwrap_or_default();
                 match Blitter::parse(&v) {
-                    Some(b) => blitter = b,
+                    Some(b) => {
+                        blitter = b;
+                        blitter_given = true;
+                    }
                     None => {
                         eprintln!("soaring: unknown renderer {v:?}\n\n{USAGE}");
                         std::process::exit(2);
@@ -148,6 +153,11 @@ fn main() -> io::Result<()> {
         f.buffer_mut().set_string(a.x + a.width.saturating_sub(s.len() as u16) / 2, a.y + a.height / 2, s, Style::default().fg(Color::Rgb(200, 220, 240)));
     })?;
     let mut app = App::new(blitter, releases);
+    app.progress = score::Progress::load();
+    app.load_settings();
+    if blitter_given {
+        app.renderer.blitter = blitter;
+    }
     if craft_given {
         app.menu = None;
         app.start(craft);
@@ -272,6 +282,8 @@ mod fly_course {
         let mut t: f64 = 0.0;
         let mut touchdown = None;
         let mut last_ring = 0;
+        let mut last_ring_t = 0.0;
+        let mut landed_t = 0.0;
         while t < 1800.0 && matches!(app.glider.state, State::Flying) {
             let g = &app.glider;
             // a wingsuit cannot turn back for a ring: aim at the first one ahead
@@ -328,9 +340,11 @@ mod fly_course {
             app.course.check(p0, app.glider.pos);
             if touchdown.is_none() && app.glider.state != State::Flying {
                 touchdown = Some(app.glider.on_airfield());
+                landed_t = t;
             }
             if app.course.next != last_ring {
                 last_ring = app.course.next;
+                last_ring_t = t;
                 let g = &app.glider;
                 println!("{craft:?} t={t:6.1} ring {last_ring:2}/{} alt {:5.0} agl {:4.0} {:4.0} km/h", app.course.rings.len(), g.pos.y, g.agl(&app.terrain), g.v * 3.6);
             }
@@ -338,6 +352,11 @@ mod fly_course {
         }
         let g = &app.glider;
         println!("{craft:?} end t={t:.0}: {}/{} rings, {} missed, state {:?}, on strip {:?}, agl {:.0}", app.course.next, app.course.rings.len(), app.course.missed, g.state, touchdown, g.agl(&app.terrain));
+        // the par times must be within a good pilot's reach
+        let flown = if craft == Craft::Wingsuit { last_ring_t } else { landed_t };
+        println!("{craft:?}: {:.0} s against par {:.0}, {} bonus rings", flown, crate::score::par(craft), app.course.bonus.len());
+        assert!(flown > 0.0 && flown <= crate::score::par(craft), "{craft:?} took {flown:.0} s, par {}", crate::score::par(craft));
+        assert!(!app.course.bonus.is_empty(), "{craft:?} has no bonus rings");
         (app.course.next, app.course.rings.len(), app.course.missed, touchdown, g.state)
     }
 

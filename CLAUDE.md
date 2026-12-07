@@ -242,6 +242,30 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   v chase or cockpit, n characters, space pause, r again, h help), held
   keys by release events or the 0.32 s rule, the HUD (height, speed,
   vario, rings, time, next ring, wind, vario tape), session logging.
+- `score.rs` (David, 2026-12-07: "now we just need to gamify it a
+  little"): ring 100 times the streak's multiplier (1, up 0.2 a ring to
+  4; a miss resets it), bonus ring 250 times it, the wingsuit's proximity
+  (50 a second at the rock, none past 60 m; clearance is height or the
+  wall either side), time 1500 at par down to 0 at 1.5 par, landing 500
+  on the strip plus up to 1000 by the mark (none at 200 m) plus 300 for
+  a soft touchdown (100 in a paddock, 500 a safe canopy landing). Pars
+  (to the landing; the wingsuit to its last ring): sailplane 840 s, hang
+  glider 800, paraglider 1100, wingsuit 56; the autopilot test must beat
+  them. Stars, each needing the one before: finish and land safely; at
+  most two missed and on the strip (wingsuit: one missed, 300
+  proximity); none missed, under par, within 50 m of the mark (wingsuit:
+  none missed, every bonus ring, under par). `Progress` keeps bests,
+  stars, flights and the settings as key=value lines in the data folder;
+  only the game loads it, so tests never write it. Bonus rings
+  (`Course::add_bonus`): up to four, on straight stretches, 70 m to the
+  side and 10 m down (wingsuit 38 m below the line), 0.8 of the ring's
+  size, where the ground leaves room; one or two a course on this terrain.
+  The landing mark is 220 m in from the strip's north end, drawn once the
+  rings are done. The results screen opens 2.5 s after the end.
+- Map: north up in the bottom left, 4 km across (wingsuit 2.4 km), land
+  shaded by height, strip, next six rings (the next pinned to the edge
+  when off the map), bonus rings, the mark, the craft's heading; `m` or
+  the menu.
 - `pad.rs`: game pads through gilrs 0.11 (xinput backend), as in
   Sleighride: optional `gamepad` feature, on by default; only pads with an
   SDL mapping are used (`SOARING_ANY_PAD=1` for the rest), which also

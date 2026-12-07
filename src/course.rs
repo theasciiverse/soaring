@@ -40,6 +40,18 @@ pub struct Course {
     /// Rings flown past without going through.
     pub missed: usize,
     pub legs: Vec<&'static str>,
+    /// Bonus rings off the line, flown in any order, and which are got.
+    pub bonus: Vec<Ring>,
+    pub bonus_got: Vec<bool>,
+    /// The spot to land on, on the strip (the gliders).
+    pub mark: Option<Vec3>,
+}
+
+/// The landing mark: on the strip's centre line, 220 m in from its north
+/// end, where the courses come in to land to the south.
+pub fn landing_mark(t: &Terrain) -> Vec3 {
+    let (x, z) = (AIRFIELD.0 * SIZE, AIRFIELD.1 * SIZE + STRIP.1 - 220.0);
+    Vec3::new(x, t.height(x, z), z)
 }
 
 pub fn start() -> (Vec3, f64) {
@@ -53,6 +65,61 @@ fn heading_vec(psi: f64) -> Vec3 {
 }
 
 impl Course {
+    fn new(t: &Terrain, start: (Vec3, f64), rings: Vec<Ring>, legs: Vec<&'static str>, wingsuit: bool) -> Course {
+        let mut c = Course { start, rings, next: 0, missed: 0, legs, bonus: Vec::new(), bonus_got: Vec::new(), mark: (!wingsuit).then(|| landing_mark(t)) };
+        c.add_bonus(t, wingsuit);
+        c
+    }
+
+    /// A few bonus rings beside the line on its straighter stretches (for
+    /// the wingsuit, below it, nearer the canyon's floor), smaller than
+    /// the line's, where the ground leaves room to fly them.
+    fn add_bonus(&mut self, t: &Terrain, wingsuit: bool) {
+        let n = self.rings.len();
+        let mut side = 1.0;
+        let mut i = 3;
+        while i + 3 < n && self.bonus.len() < 4 {
+            let (a, r, b) = (self.rings[i - 1], self.rings[i], self.rings[i + 1]);
+            let straight = a.n.dot(r.n) > 0.9 && r.n.dot(b.n) > 0.9 && a.leg == r.leg && r.leg == b.leg;
+            if !straight {
+                i += 1;
+                continue;
+            }
+            let right = Vec3::new(r.n.z, 0.0, -r.n.x);
+            let c = if wingsuit { r.c - Vec3::new(0.0, 38.0, 0.0) } else { r.c + right * (70.0 * side) - Vec3::new(0.0, 10.0, 0.0) };
+            let rr = r.r * 0.8;
+            // room under it, and on the way in and out of it
+            let clear = |p: Vec3, room: f64| t.height(p.x, p.z) < p.y - room;
+            let room = if wingsuit { rr + 10.0 } else { rr + 25.0 };
+            let ok = (0..=8).all(|k| {
+                let f = k as f64 / 8.0;
+                clear(a.c + (c - a.c) * f, room) && clear(c + (b.c - c) * f, room)
+            });
+            if ok {
+                self.bonus.push(Ring { c, n: r.n, r: rr, leg: r.leg });
+                side = -side;
+                i += if wingsuit { 4 } else { 7 };
+            } else {
+                i += 1;
+            }
+        }
+        self.bonus_got = vec![false; self.bonus.len()];
+        log::debug!("{} bonus rings", self.bonus.len());
+    }
+
+    /// Did the move from p0 to p1 fly through a bonus ring not yet got?
+    pub fn check_bonus(&mut self, p0: Vec3, p1: Vec3) -> bool {
+        for (j, r) in self.bonus.iter().enumerate() {
+            if self.bonus_got[j] || hdist(p1, r.c) > 200.0 {
+                continue;
+            }
+            if through(r, p0, p1) {
+                self.bonus_got[j] = true;
+                return true;
+            }
+        }
+        false
+    }
     /// Lay the course on this terrain, adding the thermal it needs.
     pub fn home_valley(t: &Terrain, air: &mut Air) -> Course {
         let mut rings = Vec::new();
@@ -182,7 +249,7 @@ impl Course {
         rings.push(Ring { c: pre, n: heading_vec(PI), r: RING_R, leg: 3 });
         rings.push(Ring { c: thr, n: heading_vec(PI), r: RING_R, leg: 3 });
         log::debug!("course: {} rings, final glide {:.0} m from {:.0} m to {:.0} m", rings.len(), dist, top.c.y, thr.y);
-        Course { start: start(), rings, next: 0, missed: 0, legs }
+        Course::new(t, start(), rings, legs, false)
     }
 
     /// The wingsuit line: exit from the head of the gorge, down the slot
@@ -227,7 +294,7 @@ impl Course {
         }
         let legs = vec!["Exit! Dive for speed and follow the rings.", "Down the gorge: between the walls, fast.", "Out over the valley: pull the canopy with p, then land."];
         log::debug!("wingsuit line: exit at {:.0} m, {} rings, last at {:.0} m", start.0.y, rings.len(), rings.last().map_or(0.0, |r| r.c.y));
-        Course { start, rings, next: 0, missed: 0, legs }
+        Course::new(t, start, rings, legs, true)
     }
 
     /// Fly a copy of the craft at trim speed straight for (x, z), as a
@@ -451,7 +518,7 @@ impl Course {
         rings.push(Ring { c: thr, n: heading_vec(PI), r: ring_r, leg: 2 });
         log::debug!("slope course ({}): launch at {:.0} m, {} rings, final glide {:.0} m from {:.0} m", if hang { "hang glider" } else { "paraglider" }, lp.y, rings.len(), hdist(top.c, thr), top.c.y);
         let legs = vec!["Off the hill! Along the face: the wind rises up it.", "A thermal: circle up tight with the rings.", "Home to the club's strip, then land."];
-        Course { start, rings, next: 0, missed: 0, legs }
+        Course::new(t, start, rings, legs, false)
     }
 
     pub fn done(&self) -> bool {
@@ -462,19 +529,25 @@ impl Course {
     /// the few after it (the ones between count as missed)?
     pub fn check(&mut self, p0: Vec3, p1: Vec3) -> bool {
         for j in self.next..(self.next + 4).min(self.rings.len()) {
-            let r = self.rings[j];
-            let rel = |p: Vec3| Vec3::new(wrap_delta(r.c.x, p.x), p.y - r.c.y, wrap_delta(r.c.z, p.z));
-            let (a, b) = (rel(p0), rel(p1));
-            let (s0, s1) = (a.dot(r.n), b.dot(r.n));
-            if s0 < 0.0 && s1 >= 0.0 {
-                let q = a + (b - a) * (s0 / (s0 - s1));
-                if q.mag() < r.r {
-                    self.missed += j - self.next;
-                    self.next = j + 1;
-                    return true;
-                }
+            if through(&self.rings[j], p0, p1) {
+                self.missed += j - self.next;
+                self.next = j + 1;
+                return true;
             }
         }
         false
     }
+}
+
+/// Did the move from p0 to p1 cross the ring's plane, the way it faces,
+/// inside it?
+fn through(r: &Ring, p0: Vec3, p1: Vec3) -> bool {
+    let rel = |p: Vec3| Vec3::new(wrap_delta(r.c.x, p.x), p.y - r.c.y, wrap_delta(r.c.z, p.z));
+    let (a, b) = (rel(p0), rel(p1));
+    let (s0, s1) = (a.dot(r.n), b.dot(r.n));
+    if s0 < 0.0 && s1 >= 0.0 {
+        let q = a + (b - a) * (s0 / (s0 - s1));
+        return q.mag() < r.r;
+    }
+    false
 }
