@@ -15,10 +15,12 @@ crossterm = "0.28"
 log = "0.4"
 env_logger = "0.11"
 gilrs = { version = "0.11", optional = true, default-features = false, features = ["xinput"] }
+rodio = { version = "0.22", default-features = false, features = ["playback"], optional = true }
 
 [features]
-default = ["gamepad"]
+default = ["gamepad", "sound"]
 gamepad = ["dep:gilrs"]
+sound = ["dep:rodio"]
 
 
 [profile.release]

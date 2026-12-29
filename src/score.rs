@@ -252,6 +252,12 @@ impl Progress {
         self.save();
     }
 
+    /// Where a flight's ghost is kept; none in the tests, as they have no
+    /// file.
+    pub fn ghost_path(&self, craft: Craft) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| p.with_file_name(format!("ghost-{}.txt", key(craft))))
+    }
+
     pub fn save(&self) {
         let Some(p) = &self.path else { return };
         if let Some(d) = p.parent() {

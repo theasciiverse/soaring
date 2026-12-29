@@ -266,6 +266,19 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   shaded by height, strip, next six rings (the next pinned to the edge
   when off the map), bonus rings, the mark, the craft's heading; `m` or
   the menu.
+- `audio.rs` (2026-12-29): all synthesised, one endless rodio source (0.22,
+  optional `sound` feature, on by default; Linux needs ALSA) fed a `Live`
+  once a frame by `App::sounding`. Vario: beeps from +0.3 m/s (off under
+  0.15), 620 Hz and an octave every 5 m/s, 1.6 to 8 a second; a low tone
+  under -2.4 m/s sink (off over -1.9), not with the brakes out; none on the
+  wingsuit and canopy. Wind by speed and craft, brakes, rough air, stall
+  buffet, roll-out; ring chimes climb with the streak. `x` or the menu:
+  on, no vario, off. `WAV=file.wav cargo test --release wav` writes a tour.
+- `ghost.rs` (2026-12-29): the best-scoring run of each flight, sampled 4
+  times a second with its ring times, in `ghost-<craft>.txt` beside
+  `progress.txt`; drawn in blue (fading out within 33 m of the craft) and
+  on the map, seconds ahead or behind in the ring's popup. `g` or the menu.
+  `GHOST=file.ppm cargo test --release ghost_picture` draws one.
 - `pad.rs`: game pads through gilrs 0.11 (xinput backend), as in
   Sleighride: optional `gamepad` feature, on by default; only pads with an
   SDL mapping are used (`SOARING_ANY_PAD=1` for the rest), which also
@@ -284,9 +297,10 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   path and nose angle), `--fly SECS,ROLL,PITCH`, `--cockpit` and `-c CRAFT`
   for screenshots.
 
-Next: sound (the vario's tone above all), the clubhouse and its challenge
+Next: the clubhouse and its challenge
 board, more lands, rings and hazards (birds, power lines, rotor), wave
-lift, a better cockpit, a ghost of the best run.
+lift, a better cockpit. The sound's levels and the vario's thresholds want
+David's ear.
 
 ## Not to be confused with
 

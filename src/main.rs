@@ -1,8 +1,10 @@
 mod air;
 mod app;
+mod audio;
 mod blit;
 mod camera;
 mod course;
+mod ghost;
 mod glider;
 mod glyphs;
 mod math;
@@ -43,6 +45,7 @@ Gliding over a mountain valley: no engine, only height and the air.
                         (with --shot) fly that long first, controls -1..1
   -c, --craft NAME      fly straight away, without the menu: sailplane,
                         hang, para or wingsuit (1 to 4)
+      --mute            no sound
   -h, --help            this text
   -V, --version         the version
 ";
@@ -60,6 +63,7 @@ fn main() -> io::Result<()> {
     let mut bench = false;
     let mut shot: Option<String> = None;
     let mut cockpit = false;
+    let mut mute = false;
     let mut craft = glider::Craft::Sailplane;
     let mut craft_given = false;
     let mut fly: Vec<f64> = Vec::new();
@@ -90,6 +94,7 @@ fn main() -> io::Result<()> {
             "--bench" => bench = true,
             "--shot" => shot = args.next(),
             "--cockpit" => cockpit = true,
+            "--mute" => mute = true,
             "-c" | "--craft" => {
                 craft_given = true;
                 craft = match args.next().as_deref() {
@@ -165,13 +170,15 @@ fn main() -> io::Result<()> {
     if cockpit {
         app.view = app::View::Cockpit;
     }
-    let result = run(&mut terminal, &mut app);
+    let audio = audio::Audio::new(mute);
+    app.sound_ok = audio.available();
+    let result = run(&mut terminal, &mut app, &audio);
     restore();
     info!("soaring exiting");
     result
 }
 
-fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> io::Result<()> {
+fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App, audio: &audio::Audio) -> io::Result<()> {
     let mut last = Instant::now();
     let mut last_snap = Instant::now();
     let mut pads = pad::Pads::new();
@@ -185,6 +192,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> 
             break;
         }
         app.update(dt);
+        audio.set(app.sounding(), app.take_sfx());
         if app.moving() || app.renderer.settling() || app.help {
             terminal.draw(|f| {
                 let area = f.area();

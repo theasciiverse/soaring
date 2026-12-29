@@ -224,6 +224,8 @@ pub struct Renderer {
 pub struct Overlay<'a> {
     pub course: Option<&'a Course>,
     pub glider: Option<&'a Glider>,
+    /// The best run's craft, seen through.
+    pub ghost: Option<&'a Glider>,
 }
 
 impl Renderer {
@@ -295,6 +297,9 @@ impl Renderer {
         if let Some(course) = ov.course {
             draw_rings(&mut lin, &depth, pw, ph, &cam, course);
         }
+        if let Some(g) = ov.ghost {
+            draw_ghost(&mut lin, &depth, pw, ph, &cam, g, scene.sun, ov.glider);
+        }
         if let Some(g) = ov.glider {
             draw_glider(&mut lin, &mut depth, pw, ph, &cam, g, scene.sun);
         }
@@ -320,6 +325,9 @@ impl Renderer {
         let (mut lin, mut depth) = self.pass(scene, &cam, w, h, None);
         if let Some(course) = ov.course {
             draw_rings(&mut lin, &depth, w, h, &cam, course);
+        }
+        if let Some(g) = ov.ghost {
+            draw_ghost(&mut lin, &depth, w, h, &cam, g, scene.sun, ov.glider);
         }
         if let Some(g) = ov.glider {
             draw_glider(&mut lin, &mut depth, w, h, &cam, g, scene.sun);
@@ -450,6 +458,28 @@ fn draw_rings(img: &mut [Rgb], depth: &[f32], pw: usize, ph: usize, cam: &Camera
                 }
             }
             prev = Some((x, y, z));
+        }
+    }
+}
+
+/// The ghost: the craft in clear blue, a little seen through, fading out close
+/// by so it never hides the player's own.
+fn draw_ghost(img: &mut [Rgb], depth: &[f32], pw: usize, ph: usize, cam: &Camera, g: &Glider, sun: Vec3, own: Option<&Glider>) {
+    let away = own.map_or(100.0, |o| (rel(cam, o.pos) - rel(cam, g.pos)).mag());
+    let k = (0.85 * ((away - 8.0) / 25.0).clamp(0.0, 1.0)) as f32;
+    if k <= 0.0 {
+        return;
+    }
+    let mut over = img.to_vec();
+    let mut d = depth.to_vec();
+    draw_glider(&mut over, &mut d, pw, ph, cam, g, sun);
+    for i in 0..img.len() {
+        if d[i] < depth[i] {
+            let l = (over[i][0] + over[i][1] + over[i][2]) / 3.0;
+            let tint = [0.05 + 0.1 * l, 0.25 + 0.25 * l, 0.9 + 0.6 * l];
+            for c in 0..3 {
+                img[i][c] += (tint[c] - img[i][c]) * k;
+            }
         }
     }
 }

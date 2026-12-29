@@ -10,9 +10,11 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::air::{wrap_delta, Air};
+use crate::audio::{Live, Sfx};
 use crate::blit::Blitter;
 use crate::camera::Camera;
 use crate::course::Course;
+use crate::ghost::Ghost;
 use crate::glider::{Controls, Craft, Glider, State};
 use crate::math::Vec3;
 use crate::pad::{Button, PadState};
@@ -39,6 +41,14 @@ pub enum MenuKind {
     Results,
 }
 
+/// What sounds: everything, all but the vario's tones, or nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sound {
+    All,
+    NoVario,
+    Off,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
     Resume,
@@ -49,6 +59,8 @@ enum Item {
     Level,
     ViewItem,
     MapItem,
+    SoundItem,
+    GhostItem,
     Drawing,
     Help,
     Quit,
@@ -66,7 +78,7 @@ impl Menu {
             MenuKind::Pause => vec![Item::Resume, Item::Again, Item::Choose],
             MenuKind::Results => return vec![Item::Again, Item::Choose, Item::Quit],
         };
-        v.extend([Item::Invert, Item::Level, Item::ViewItem, Item::MapItem, Item::Drawing, Item::Help, Item::Quit]);
+        v.extend([Item::Invert, Item::Level, Item::ViewItem, Item::MapItem, Item::SoundItem, Item::GhostItem, Item::Drawing, Item::Help, Item::Quit]);
         v
     }
 }
@@ -92,6 +104,16 @@ pub struct App {
     pub invert: bool,
     /// The small map in the corner.
     pub map: bool,
+    pub sound: Sound,
+    /// Whether there is a sound device to play it on.
+    pub sound_ok: bool,
+    /// Effects waiting for the main loop to play them.
+    sfx: Vec<Sfx>,
+    /// Fly against the best run so far.
+    pub show_ghost: bool,
+    ghost: Option<Ghost>,
+    /// This run, as it is flown.
+    run: Ghost,
     pub quit: bool,
     pub menu: Option<Menu>,
     /// The pads now, from the main loop.
@@ -144,6 +166,12 @@ impl App {
             auto_level: true,
             invert: false,
             map: true,
+            sound: Sound::All,
+            sound_ok: true,
+            sfx: Vec::new(),
+            show_ghost: true,
+            ghost: None,
+            run: Ghost::default(),
             quit: false,
             menu: Some(Menu { kind: MenuKind::Title, sel: 0 }),
             pad: PadState::default(),
@@ -203,6 +231,9 @@ impl App {
         self.finished = None;
         self.leg = 0;
         self.score = Score::default();
+        self.run = Ghost::default();
+        self.ghost = self.progress.ghost_path(craft).and_then(|p| Ghost::load(&p));
+        self.sfx.clear();
         self.outcome = None;
         self.ended = None;
         self.last_ring_at = 0.0;
@@ -309,6 +340,20 @@ impl App {
             KeyCode::Char('4') => self.start(Craft::Wingsuit),
             KeyCode::Char('p') | KeyCode::Char('P') => self.pull(),
             KeyCode::Char('m') | KeyCode::Char('M') => self.toggle_map(),
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                self.next_sound();
+                let s = format!("Sound: {}.", self.sound_name());
+                self.say(&s, 2.0);
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                self.toggle_ghost();
+                let s = match (self.show_ghost, self.ghost.is_some()) {
+                    (false, _) => "Ghost off.",
+                    (true, true) => "Ghost on: your best run flies with you.",
+                    (true, false) => "Ghost on: finish a flight, and it flies with you on the next.",
+                };
+                self.say(s, 3.0);
+            }
             _ => {}
         }
     }
@@ -355,6 +400,14 @@ impl App {
         };
         let mut o = score::outcome(&self.score, &e);
         self.progress.record(self.chosen(), &mut o);
+        // the best run becomes the ghost for the next one
+        self.run.record(self.time, &self.glider, true);
+        self.run.total = o.total;
+        if !self.run.rings.is_empty() && self.ghost.as_ref().is_none_or(|b| o.total > b.total) {
+            if let Some(p) = self.progress.ghost_path(self.chosen()) {
+                self.run.save(&p);
+            }
+        }
         info!("flight over: {} points, {} stars, new best {}", o.total, o.stars, o.new_best);
         self.outcome = Some(o);
         self.ended = Some(Instant::now());
@@ -375,6 +428,16 @@ impl App {
         if let Some(v) = p.get("set.map") {
             self.map = v == "1";
         }
+        if let Some(v) = p.get("set.sound") {
+            self.sound = match v {
+                "off" => Sound::Off,
+                "novario" => Sound::NoVario,
+                _ => Sound::All,
+            };
+        }
+        if let Some(v) = p.get("set.ghost") {
+            self.show_ghost = v == "1";
+        }
         if let Some(b) = p.get("set.drawing").and_then(Blitter::parse) {
             self.renderer.blitter = b;
         }
@@ -387,13 +450,102 @@ impl App {
         self.progress.set("set.view", if self.view == View::Cockpit { "cockpit" } else { "chase" });
         self.progress.set("set.drawing", self.renderer.blitter.short());
         self.progress.set("set.map", b(self.map));
+        self.progress.set("set.ghost", b(self.show_ghost));
+        let s = match self.sound {
+            Sound::All => "all",
+            Sound::NoVario => "novario",
+            Sound::Off => "off",
+        };
+        self.progress.set("set.sound", s);
         self.progress.save();
     }
 
     fn pull(&mut self) {
         if self.glider.deploy() {
             info!("canopy open");
+            self.sfx.push(Sfx::Canopy);
             self.say("Canopy open. Steer for a flat spot and land.", 5.0);
+        }
+    }
+
+    fn next_sound(&mut self) {
+        self.sound = match self.sound {
+            Sound::All => Sound::NoVario,
+            Sound::NoVario => Sound::Off,
+            Sound::Off => Sound::All,
+        };
+        self.save_settings();
+    }
+
+    fn sound_name(&self) -> &'static str {
+        match self.sound {
+            _ if !self.sound_ok => "none here",
+            Sound::All => "on",
+            Sound::NoVario => "on, no vario",
+            Sound::Off => "off",
+        }
+    }
+
+    fn toggle_ghost(&mut self) {
+        self.show_ghost = !self.show_ghost;
+        self.save_settings();
+    }
+
+    /// The best run's craft at this moment of the flight.
+    fn ghost_now(&self) -> Option<Glider> {
+        if !self.show_ghost {
+            return None;
+        }
+        self.ghost.as_ref()?.at(self.time, self.chosen())
+    }
+
+    /// What the air and the craft sound like now.
+    pub fn sounding(&self) -> Live {
+        let g = &self.glider;
+        if self.sound == Sound::Off || self.paused || self.help {
+            return Live::default();
+        }
+        if let Some(m) = &self.menu {
+            // a breeze round the title, and quiet over the others
+            let wind = if m.kind == MenuKind::Title { 0.12 } else { 0.0 };
+            return Live { wind, bright: 0.05, ..Live::default() };
+        }
+        match g.state {
+            State::Crashed(_) => return Live::default(),
+            State::Landed => return Live { rolling: (g.v / 20.0).min(1.0) as f32, ..Live::default() },
+            State::Flying => {}
+        }
+        // the speeds the wind grows over, and how much of it the pilot
+        // hears: a sailplane's is behind glass, a wingsuit's all round
+        let (lo, hi, gain) = match g.craft {
+            Craft::Sailplane => (15.0, 60.0, 0.55),
+            Craft::HangGlider => (6.0, 26.0, 0.7),
+            Craft::Paraglider => (5.0, 18.0, 0.55),
+            Craft::Wingsuit => (25.0, 80.0, 1.0),
+            Craft::Canopy => (4.0, 18.0, 0.6),
+        };
+        let x = ((g.v - lo) / (hi - lo)).clamp(0.0, 1.0);
+        // falling is all a wingsuit and its canopy do: no vario on them.
+        // Nor a sink tone for sink the brakes were asked for.
+        let vario = (self.sound == Sound::All && !matches!(g.craft, Craft::Wingsuit | Craft::Canopy)).then_some(if g.brakes { g.vario.max(-1.0) } else { g.vario } as f32);
+        Live {
+            vario,
+            wind: (gain * (0.12 + 0.88 * x.powf(1.4))) as f32,
+            bright: x as f32,
+            rough: g.shake as f32,
+            brakes: g.brakes && g.craft == Craft::Sailplane,
+            stalled: g.stalled,
+            rolling: 0.0,
+        }
+    }
+
+    /// The effects since the last time.
+    pub fn take_sfx(&mut self) -> Vec<Sfx> {
+        let v = std::mem::take(&mut self.sfx);
+        if self.sound == Sound::Off {
+            Vec::new()
+        } else {
+            v
         }
     }
 
@@ -457,6 +609,7 @@ impl App {
         if let Some(m) = self.menu.as_mut() {
             let n = m.items().len() as i32;
             m.sel = (m.sel as i32 + d).rem_euclid(n) as usize;
+            self.sfx.push(Sfx::Click);
         }
     }
 
@@ -472,6 +625,8 @@ impl App {
             Some(Item::ViewItem) => self.toggle_view(),
             Some(Item::Drawing) => self.next_drawing(),
             Some(Item::MapItem) => self.toggle_map(),
+            Some(Item::SoundItem) => self.next_sound(),
+            Some(Item::GhostItem) => self.toggle_ghost(),
             _ => {}
         }
     }
@@ -609,6 +764,7 @@ impl App {
             self.time += h;
             if self.course.check_bonus(p0, self.glider.pos) {
                 self.score.bonus_ring();
+                self.sfx.push(Sfx::Bonus);
             }
             if self.glider.craft == Craft::Wingsuit && self.glider.state == State::Flying {
                 let c = self.clearance();
@@ -616,9 +772,19 @@ impl App {
             }
             let missed = self.course.missed;
             if self.course.check(p0, self.glider.pos) {
-                self.score.ring(self.course.missed - missed);
+                let skipped = self.course.missed - missed;
+                self.score.ring(skipped);
+                self.sfx.push(if skipped > 0 { Sfx::Missed } else { Sfx::Ring(self.score.streak) });
                 self.last_ring_at = self.time;
                 let n = self.course.next;
+                self.run.ring(n - 1, self.time);
+                // ahead of the best run, or behind it
+                if let (true, Some(Some(t))) = (self.show_ghost, self.ghost.as_ref().and_then(|b| b.rings.get(n - 1))) {
+                    let d = t - self.time;
+                    if let Some((s, _)) = self.score.popup.as_mut() {
+                        s.push_str(&format!("  {:.1} s {}", d.abs(), if d >= 0.0 { "ahead" } else { "behind" }));
+                    }
+                }
                 info!("ring {} of {} at {:.1} s", n, self.course.rings.len(), self.time - self.course_start);
                 if let Some(r) = self.course.rings.get(n) {
                     if r.leg != self.leg {
@@ -631,7 +797,15 @@ impl App {
                 }
             }
         }
+        if self.glider.state == State::Flying {
+            self.run.record(self.time, &self.glider, false);
+        }
         if self.glider.state != before {
+            self.sfx.push(match self.glider.state {
+                State::Crashed(why) if why.contains("lake") => Sfx::Splash,
+                State::Crashed(_) => Sfx::Crashed,
+                _ => Sfx::Landed,
+            });
             info!("glider {:?}", self.glider.state);
             match self.glider.state {
                 State::Landed => {
@@ -715,7 +889,8 @@ impl App {
         let cam = self.camera();
         let scene = Scene { terrain: &self.terrain, air: &self.air, sun: self.sun, time: self.time };
         let title = self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Title);
-        let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase || title).then_some(&self.glider) };
+        let ghost = if title { None } else { self.ghost_now() };
+        let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase || title).then_some(&self.glider), ghost: ghost.as_ref() };
         self.renderer.draw(buf, area, &scene, &cam, &ov);
         if !title {
             if self.map {
@@ -735,7 +910,8 @@ impl App {
     pub fn screenshot(&self, path: &str, w: usize, h: usize) -> std::io::Result<()> {
         let cam = self.camera();
         let scene = Scene { terrain: &self.terrain, air: &self.air, sun: self.sun, time: self.time };
-        let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase).then_some(&self.glider) };
+        let ghost = self.ghost_now();
+        let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase).then_some(&self.glider), ghost: ghost.as_ref() };
         let img = self.renderer.picture(&scene, &cam, &ov, w, h);
         let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
         for c in img {
@@ -865,6 +1041,9 @@ impl App {
         }
         if let (true, Some(m)) = (self.course.done(), self.course.mark) {
             put(buf, m, '✚', Color::Rgb(255, 90, 70));
+        }
+        if let Some(b) = self.ghost_now() {
+            put(buf, b.pos, arrow8(b.yaw), Color::Rgb(130, 190, 255));
         }
         put(buf, g.pos, arrow8(g.yaw), Color::Rgb(255, 255, 255));
         buf.set_string(x0, y0, "N", Style::default().fg(Color::White).bg(Color::Rgb(20, 28, 36)).add_modifier(Modifier::BOLD));
@@ -1089,6 +1268,8 @@ impl App {
             Item::Level => (format!("Wings             {}", on_off(self.auto_level, "level by themselves", "stay banked")), "Let go of a turn and the wings level, or they stay where you left them, as in a real glider."),
             Item::ViewItem => (format!("View              {}", if self.view == View::Chase { "chase" } else { "cockpit" }), "From behind the craft, or from its seat."),
             Item::MapItem => (format!("Map               {}", if self.map { "on" } else { "off" }), "A small map in the corner: the land, the strip, the next rings and you (m in flight)."),
+            Item::SoundItem => (format!("Sound             {}", self.sound_name()), "The vario beeps in rising air, faster and higher the better the climb (x in flight)."),
+            Item::GhostItem => (format!("Ghost             {}", on_off(self.show_ghost, "on", "off")), "Your best run of the flight, in blue, to race (g in flight)."),
             Item::Drawing => (format!("Drawing           {}", self.renderer.blitter.name()), "The characters the picture is drawn in. The best your terminal shows is picked at the start."),
             Item::Help => ("Keys and pad".into(), "How to fly, on the keys and on a game pad."),
             Item::Quit => ("Quit".into(), "Back to the terminal."),
@@ -1097,6 +1278,9 @@ impl App {
 
     fn draw_menu(&self, buf: &mut Buffer, area: Rect) {
         let Some(m) = self.menu.as_ref() else { return };
+        if area.height < 6 || area.width < 20 {
+            return;
+        }
         if m.kind == MenuKind::Results {
             self.draw_results(buf, area, m);
             return;
@@ -1107,7 +1291,8 @@ impl App {
         // a gap before the settings, and before help and quit
         let gaps = |i: usize| -> u16 {
             let first_setting = items.iter().position(|it| *it == Item::Invert).unwrap_or(0);
-            (i >= first_setting) as u16 + (i >= first_setting + 4) as u16
+            let help = items.iter().position(|it| *it == Item::Help).unwrap_or(items.len());
+            (i >= first_setting) as u16 + (i >= help) as u16
         };
         let h = (items.len() as u16 + gaps(items.len()) + 5).min(area.height);
         let x0 = area.x + area.width.saturating_sub(w) / 2;
@@ -1156,7 +1341,9 @@ impl App {
             let s = format!(" {desc} ");
             let dw = s.chars().count() as u16;
             let dx = area.x + area.width.saturating_sub(dw) / 2;
-            buf.set_string(dx.max(area.x), dy + 1, &s, Style::default().bg(Color::Rgb(10, 20, 30)).fg(Color::Rgb(255, 225, 140)));
+            // on a small screen, right under the panel, clear of the hint
+            let dy = (dy + 1).min(area.bottom() - 2);
+            buf.set_string(dx.max(area.x), dy, &s, Style::default().bg(Color::Rgb(10, 20, 30)).fg(Color::Rgb(255, 225, 140)));
         }
         let hint = " ↑↓ choose  Enter or A go  ←→ change  Esc back ";
         if area.height > 3 {
@@ -1179,33 +1366,28 @@ fn arrow8(rel: f64) -> char {
 }
 
 fn help(buf: &mut Buffer, area: Rect) {
+    // no more than 22 lines of 76, to fit an 80x24 terminal
     let lines = [
         "SOARING",
+        "Keys        Game pad",
+        "← → or A D  stick or d-pad       bank and turn",
+        "↑ ↓ or W S  stick or d-pad       nose down, faster; nose up, slower",
+        "b (hold)    shoulders, triggers  airbrakes (sailplane)",
+        "p           A, the bottom one    pull the parachute (wingsuit)",
+        "v           Y, the top one       chase view or cockpit",
+        "r           X, the left one      fly again",
+        "Esc or q    Start                the menu",
+        "h           Select               this help",
+        "i   l                            swap up and down; wings level or not",
+        "m   n                            the map; how the picture is drawn",
+        "x   g                            sound; the ghost of your best run",
+        "1 2 3 4                          fly another craft",
+        "space                            pause",
         "",
-        "No engine: only height, and the air. Find rising air,",
-        "climb in it, and spend the height to get somewhere.",
-        "",
-        "  Keys                  Game pad",
-        "  ← → or A D            stick or d-pad left, right   bank and turn",
-        "  ↑ ↓ or W S            stick or d-pad up, down      nose down, faster / up, slower",
-        "  b (hold)              shoulders or triggers        airbrakes (sailplane)",
-        "  p                     bottom button (A)            pull the parachute (wingsuit)",
-        "  v                     top button (Y)               chase view or cockpit",
-        "  r                     left button (X)              fly again",
-        "  Esc or q              Start                        the menu",
-        "  h                     Select                       this help",
-        "  i                                                  swap up and down",
-        "  l                                                  wings level by themselves, or not",
-        "  n                                                  how the picture is drawn",
-        "  m                                                  the map in the corner",
-        "  1 2 3 4                                            sailplane, hang glider, paraglider, wingsuit",
-        "  space                                              pause",
-        "",
-        "Rising air: under the cumulus clouds (thermals; circle",
-        "in them), and where the wind meets a slope (fly along",
-        "the face). Behind a ridge the air sinks and is rough.",
-        "The tape on the right shows climb (green) and sink (red).",
-        "Land on the club's strip, wings level, gently.",
+        "Rising air is under the cumulus clouds (circle in it) and where the wind",
+        "meets a slope (fly along the face). Behind a ridge it sinks and is rough.",
+        "The vario beeps faster and higher the better the climb; the tape on the",
+        "right shows it too. Land on the club's strip, wings level, gently.",
     ];
     let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 4;
     let h = lines.len() as u16 + 2;
@@ -1221,7 +1403,10 @@ fn help(buf: &mut Buffer, area: Rect) {
     }
     for (i, l) in lines.iter().enumerate() {
         let st = if i == 0 { st.fg(Color::Rgb(255, 210, 120)).add_modifier(Modifier::BOLD) } else { st };
-        buf.set_string(x0 + 2, y0 + 1 + i as u16, l, st);
+        let y = y0 + 1 + i as u16;
+        if y < area.bottom() {
+            buf.set_string(x0 + 2, y, l, st);
+        }
     }
 }
 
@@ -1268,6 +1453,121 @@ mod pad_menu {
         press(&mut app, Some(Button::South));
         assert!(app.menu.is_none());
         assert_eq!(app.glider.craft, Craft::HangGlider);
+    }
+}
+
+#[cfg(test)]
+mod screens {
+    use super::*;
+
+    /// Every screen, at sizes down to nothing much: none may draw outside
+    /// the terminal.
+    #[test]
+    fn every_screen_fits_small_terminals() {
+        let mut app = App::new(crate::blit::Blitter::Half, false);
+        app.start(Craft::Wingsuit);
+        app.menu = None;
+        app.update(0.1);
+        app.end_flight();
+        app.ended = None;
+        for (w, h) in [(80, 24), (100, 30), (60, 17), (40, 12), (20, 6), (8, 3), (2, 2), (1, 1)] {
+            let area = Rect::new(0, 0, w, h);
+            for kind in [None, Some(MenuKind::Title), Some(MenuKind::Pause), Some(MenuKind::Results)] {
+                for help in [false, true] {
+                    let n = kind.map_or(1, |kind| Menu { kind, sel: 0 }.items().len());
+                    for sel in 0..n {
+                        app.menu = kind.map(|kind| Menu { kind, sel });
+                        app.help = help;
+                        app.draw(&mut Buffer::empty(area), area);
+                    }
+                }
+            }
+        }
+    }
+
+    /// All of the help shows on 80x24.
+    #[test]
+    fn the_help_fits_80_by_24() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        help(&mut buf, area);
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("SOARING") && text.contains("wings level, gently."));
+    }
+}
+
+#[cfg(test)]
+mod sound_and_ghost {
+    use super::*;
+
+    #[test]
+    fn it_sounds_only_in_flight_and_as_set() {
+        let mut app = App::new(crate::blit::Blitter::Half, false);
+        app.start(Craft::Sailplane);
+        app.menu = None;
+        app.update(0.1);
+        assert!(app.sounding().vario.is_some() && app.sounding().wind > 0.0);
+        app.glider.vario = -5.0;
+        assert_eq!(app.sounding().vario, Some(-5.0));
+        app.glider.brakes = true;
+        assert_eq!(app.sounding().vario, Some(-1.0), "the brakes set off the sink tone");
+        app.next_sound();
+        assert!(app.sounding().vario.is_none() && app.sounding().wind > 0.0);
+        app.next_sound();
+        assert_eq!(app.sounding(), Live::default());
+        app.sound = Sound::All;
+        app.paused = true;
+        assert_eq!(app.sounding(), Live::default());
+        app.start(Craft::Wingsuit);
+        assert!(app.sounding().vario.is_none());
+    }
+
+    /// `GHOST=file.ppm cargo test --release ghost_picture` draws the ghost
+    /// ahead of the craft, for looking at.
+    #[test]
+    fn ghost_picture() {
+        let Ok(path) = std::env::var("GHOST") else { return };
+        let mut app = App::new(crate::blit::Blitter::Half, false);
+        app.start(Craft::Sailplane);
+        app.menu = None;
+        let mut run = Ghost::default();
+        for i in 0..240 {
+            let g = &app.glider;
+            let mut ahead = Glider::new(Craft::Sailplane, g.pos + g.forward() * 45.0 + Vec3::new(9.0, 3.0, 0.0), g.yaw);
+            ahead.bank = 0.4;
+            run.record(app.time, &ahead, i == 239);
+            app.update(1.0 / 60.0);
+        }
+        app.time -= 0.5;
+        app.ghost = Some(run);
+        app.screenshot(&path, 640, 360).unwrap();
+    }
+
+    /// The second time round, the first run's recording is where the craft
+    /// was, moment by moment.
+    #[test]
+    fn a_recorded_run_flies_again() {
+        let mut app = App::new(crate::blit::Blitter::Half, false);
+        app.start(Craft::Wingsuit);
+        app.menu = None;
+        let mut track = Vec::new();
+        for _ in 0..300 {
+            app.update(1.0 / 60.0);
+            if app.glider.state != State::Flying {
+                break;
+            }
+            track.push((app.time, app.glider.pos));
+        }
+        assert!(track.len() > 60, "flew only {} frames", track.len());
+        let run = app.run.clone();
+        app.start(Craft::Wingsuit);
+        assert!(app.ghost_now().is_none(), "a ghost with no file");
+        app.ghost = Some(run);
+        for (t, p) in &track[..track.len() - 20] {
+            app.time = *t;
+            let g = app.ghost_now().unwrap();
+            assert!((g.pos - *p).mag() < 1.0, "{:?} against {p:?}", g.pos);
+        }
     }
 }
 
