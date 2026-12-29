@@ -24,6 +24,10 @@ pub const SNOW: f64 = 1950.0;
 /// The airfield's middle (as fractions of the tile) and its height.
 pub const AIRFIELD: (f64, f64) = (0.555, 0.47);
 pub const AIRFIELD_H: f64 = 490.0;
+/// The clubhouse from the airfield's middle, and the clearing in the woods
+/// round it, from none standing to all, in metres.
+pub const CLUB: (f64, f64) = (96.0, -90.0);
+const CLEARING: (f64, f64) = (110.0, 210.0);
 /// Half the strip's width and length, in metres.
 pub const STRIP: (f64, f64) = (45.0, 520.0);
 /// The lake: middle and radius as fractions of the tile.
@@ -144,6 +148,14 @@ pub fn draw_noise(u: f64, v: f64, seed: u32) -> f64 {
     let top = hash(x, y) + (hash(x + 1, y) - hash(x, y)) * sx;
     let bot = hash(x, y + 1) + (hash(x + 1, y + 1) - hash(x, y + 1)) * sx;
     top + (bot - top) * sy
+}
+
+/// How much forest stands at a point: beech on the lower slopes.
+pub fn forest(x: f64, y: f64, z: f64, slope: f64) -> f64 {
+    let n1 = draw_noise(x / 53.0, z / 53.0, 101);
+    let n3 = draw_noise(x / 430.0, z / 430.0, 103);
+    let from_club = (pdist(x / SIZE, AIRFIELD.0 + CLUB.0 / SIZE).powi(2) + pdist(z / SIZE, AIRFIELD.1 + CLUB.1 / SIZE).powi(2)).sqrt() * SIZE;
+    smooth(0.47, 0.55, n3 * 0.7 + n1 * 0.3) * smooth(1280.0, 1120.0, y) * smooth(WATER + 20.0, WATER + 70.0, y) * smooth(0.5, 0.68, slope) * smooth(0.995, 0.96, slope) * smooth(CLEARING.0, CLEARING.1, from_club)
 }
 
 /// Fractal noise over the tile (u, v in 0..1), 0 to 1.
@@ -277,6 +289,32 @@ impl Terrain {
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub fn samples(&self) -> (&[f32], &[f32]) {
         (&self.h, &self.bmax)
+    }
+
+    /// Where forest stands and where the rock is bare, two bytes a sample,
+    /// for the graphics card. As `Scene::material` has them.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub fn cover(&self) -> Vec<u8> {
+        let mut out = vec![0u8; N * N * 2];
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let rows = N.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (ci, chunk) in out.chunks_mut(rows * N * 2).enumerate() {
+                s.spawn(move || {
+                    for (i, c) in chunk.chunks_mut(2).enumerate() {
+                        let (ix, iz) = (i % N, ci * rows + i / N);
+                        let (x, z) = (ix as f64 * CELL, iz as f64 * CELL);
+                        let at = |dx: usize, dz: usize| self.h[((iz + dz) % N) * N + (ix + dx) % N] as f64;
+                        let y = at(0, 0);
+                        let (gx, gz) = ((at(1, 0) - at(N - 1, 0)) / (2.0 * CELL), (at(0, 1) - at(0, N - 1)) / (2.0 * CELL));
+                        let slope = 1.0 / (1.0 + gx * gx + gz * gz).sqrt();
+                        c[0] = (forest(x, y, z, slope) * 255.0) as u8;
+                        c[1] = (smooth(0.86, 0.6, slope) * 255.0) as u8;
+                    }
+                });
+            }
+        });
+        out
     }
 
     #[inline]

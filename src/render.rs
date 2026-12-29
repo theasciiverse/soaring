@@ -16,9 +16,12 @@ use crate::air::{wrap_delta, Air, CloudMap, CLOUD_BASE};
 use crate::blit::{self, Blitter};
 use crate::camera::Camera;
 use crate::course::Course;
+use crate::club::Room;
+use crate::field::{self, Field};
 use crate::glider::{Craft, Glider};
 use crate::gpu::Gpu;
 use crate::math::Vec3;
+use crate::mesh::{self, Canvas, Mat, Mesh, Shadow, Spot};
 use crate::terrain::{self, draw_noise, smooth, Terrain, SIZE, SNOW, WATER};
 
 pub type Rgb = [f32; 3];
@@ -51,11 +54,14 @@ pub struct Scene<'a> {
     pub clouds: CloudMap,
     pub sun: Vec3,
     pub time: f64,
+    /// How far the wind has carried the clouds.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub drift: (f64, f64),
 }
 
 impl<'a> Scene<'a> {
     pub fn new(terrain: &'a Terrain, air: &Air, sun: Vec3, time: f64) -> Scene<'a> {
-        Scene { terrain, clouds: CloudMap::new(air, time), sun, time }
+        Scene { terrain, clouds: CloudMap::new(air, time), sun, time, drift: (air.wind.x * time * 0.3, air.wind.z * time * 0.3) }
     }
 
     fn sky(&self, d: Vec3) -> Vec3 {
@@ -93,7 +99,7 @@ impl<'a> Scene<'a> {
         let g = smooth(600.0, 505.0, p.y) * smooth(0.42, 0.62, n3);
         c = mix(c, Vec3::new(0.13, 0.24, 0.06) * (0.85 + 0.3 * n2), g);
         // beech forest on the lower slopes
-        let forest = smooth(0.47, 0.55, n3 * 0.7 + n1 * 0.3) * smooth(1280.0, 1120.0, p.y) * smooth(WATER + 20.0, WATER + 70.0, p.y) * smooth(0.5, 0.68, slope) * smooth(0.995, 0.96, slope);
+        let forest = terrain::forest(x, p.y, z, slope);
         c = mix(c, Vec3::new(0.035, 0.085, 0.03) * (0.7 + 0.6 * n2), forest);
         // rock where it is steep or high
         let rock = (smooth(0.8, 0.6, slope + 0.12 * (n1 - 0.5)) + smooth(1800.0, 2400.0, p.y) * smooth(0.92, 0.75, slope)).min(1.0);
@@ -236,6 +242,18 @@ pub struct Overlay<'a> {
     pub glider: Option<&'a Glider>,
     /// The best run's craft, seen through.
     pub ghost: Option<&'a Glider>,
+    /// The airfield, with the windsock in this wind.
+    pub field: Option<(&'a Field, Vec3)>,
+    pub room: Option<Inside<'a>>,
+}
+
+/// The clubhouse round the camera.
+pub struct Inside<'a> {
+    pub room: &'a Room,
+    pub mesh: &'a Mesh,
+    pub shadow: &'a Shadow,
+    /// The camera in the club's space.
+    pub cam: Camera,
 }
 
 impl Renderer {
@@ -313,6 +331,7 @@ impl Renderer {
         let same_size = self.key.is_some_and(|k| k.pw == pw && k.ph == ph && k.blitter == key.blitter);
         self.key = Some(key);
 
+        let mut land_ms = 0.0;
         if moved {
             if !same_size {
                 self.div = if self.gpu.is_some() { 1 } else { 2 };
@@ -321,6 +340,7 @@ impl Renderer {
             let div = self.div;
             let (rw, rh) = (pw.div_ceil(div), ph.div_ceil(div));
             let (img, depth) = self.trace(scene, &cam, rw, rh, 0, self.spp);
+            land_ms = start.elapsed().as_secs_f64() * 1000.0;
             self.accum = vec![[0.0; 3]; pw * ph];
             self.depth = vec![f32::INFINITY; pw * ph];
             for y in 0..ph {
@@ -352,15 +372,7 @@ impl Renderer {
         let inv = 1.0 / self.samples.max(1) as f32;
         let mut lin: Vec<Rgb> = self.accum.iter().map(|c| [c[0] * inv, c[1] * inv, c[2] * inv]).collect();
         let mut depth = self.depth.clone();
-        if let Some(course) = ov.course {
-            draw_rings(&mut lin, &depth, pw, ph, &cam, course);
-        }
-        if let Some(g) = ov.ghost {
-            draw_ghost(&mut lin, &depth, pw, ph, &cam, g, scene.sun, ov.glider);
-        }
-        if let Some(g) = ov.glider {
-            draw_glider(&mut lin, &mut depth, pw, ph, &cam, g, scene.sun);
-        }
+        overlay(&mut Canvas { img: &mut lin, depth: &mut depth, w: pw, h: ph, threads: self.threads }, scene, &cam, ov);
         let mut img = vec![[0u8; 3]; lin.len()];
         let part = lin.len().div_ceil(self.threads);
         std::thread::scope(|s| {
@@ -372,14 +384,15 @@ impl Renderer {
         blit::blit(&img, pw, ph, self.blitter, sky.as_deref(), buf, area);
 
         let ms = start.elapsed().as_secs_f64() * 1000.0;
+        // the land gives way when it is slow, not when what stands on it is
         if moved {
             if self.gpu.is_some() {
                 // the whole resolution first, then samples to smooth it
-                if ms > TARGET_GPU_MS && self.spp > 1 {
+                if land_ms > TARGET_GPU_MS && self.spp > 1 {
                     self.spp /= 2;
-                } else if ms > TARGET_MS && self.div < 4 {
+                } else if land_ms > TARGET_MS && self.div < 4 {
                     self.div += 1;
-                } else if ms < TARGET_GPU_MS * 0.4 {
+                } else if land_ms < TARGET_GPU_MS * 0.4 {
                     if self.div > 1 {
                         self.div -= 1;
                     } else if self.spp < 8 {
@@ -396,19 +409,11 @@ impl Renderer {
     }
 
     /// A full picture at w x h pixels with the overlays, for screenshots.
-    pub fn picture(&self, scene: &Scene, camera: &Camera, ov: &Overlay, w: usize, h: usize) -> Vec<[u8; 3]> {
+    pub fn picture(&mut self, scene: &Scene, camera: &Camera, ov: &Overlay, w: usize, h: usize) -> Vec<[u8; 3]> {
         let mut cam = *camera;
         cam.aspect = w as f64 / h as f64;
-        let (mut lin, mut depth) = self.pass(scene, &cam, w, h, None);
-        if let Some(course) = ov.course {
-            draw_rings(&mut lin, &depth, w, h, &cam, course);
-        }
-        if let Some(g) = ov.ghost {
-            draw_ghost(&mut lin, &depth, w, h, &cam, g, scene.sun, ov.glider);
-        }
-        if let Some(g) = ov.glider {
-            draw_glider(&mut lin, &mut depth, w, h, &cam, g, scene.sun);
-        }
+        let (mut lin, mut depth) = self.trace(scene, &cam, w, h, 0, MAX_SAMPLES);
+        overlay(&mut Canvas { img: &mut lin, depth: &mut depth, w, h, threads: self.threads }, scene, &cam, ov);
         lin.iter().map(|&c| tonemap(c, 1.0)).collect()
     }
 
@@ -541,17 +546,18 @@ fn draw_rings(img: &mut [Rgb], depth: &[f32], pw: usize, ph: usize, cam: &Camera
 
 /// The ghost: the craft in clear blue, a little seen through, fading out close
 /// by so it never hides the player's own.
-fn draw_ghost(img: &mut [Rgb], depth: &[f32], pw: usize, ph: usize, cam: &Camera, g: &Glider, sun: Vec3, own: Option<&Glider>) {
+fn draw_ghost(cv: &mut Canvas, scene: &Scene, cam: &Camera, g: &Glider, own: Option<&Glider>) {
     let away = own.map_or(100.0, |o| (rel(cam, o.pos) - rel(cam, g.pos)).mag());
     let k = (0.85 * ((away - 8.0) / 25.0).clamp(0.0, 1.0)) as f32;
     if k <= 0.0 {
         return;
     }
-    let mut over = img.to_vec();
-    let mut d = depth.to_vec();
-    draw_glider(&mut over, &mut d, pw, ph, cam, g, sun);
+    let mut over = cv.img.to_vec();
+    let mut d = cv.depth.to_vec();
+    draw_craft(&mut Canvas { img: &mut over, depth: &mut d, w: cv.w, h: cv.h, threads: cv.threads }, scene, cam, g);
+    let img = &mut *cv.img;
     for i in 0..img.len() {
-        if d[i] < depth[i] {
+        if d[i] < cv.depth[i] {
             let l = (over[i][0] + over[i][1] + over[i][2]) / 3.0;
             let tint = [0.05 + 0.1 * l, 0.25 + 0.25 * l, 0.9 + 0.6 * l];
             for c in 0..3 {
@@ -561,41 +567,148 @@ fn draw_ghost(img: &mut [Rgb], depth: &[f32], pw: usize, ph: usize, cam: &Camera
     }
 }
 
-/// The glider as a few flat-shaded triangles, for the chase view.
-fn draw_glider(img: &mut [Rgb], depth: &mut [f32], pw: usize, ph: usize, cam: &Camera, g: &Glider, sun: Vec3) {
+/// All that is drawn over the land: shadows on it, the airfield, the rings,
+/// the craft, or the clubhouse the camera stands in.
+fn overlay(cv: &mut Canvas, scene: &Scene, cam: &Camera, ov: &Overlay) {
+    // the room first: what its walls hide need not be lit
+    if let Some(i) = &ov.room {
+        let c = Camera { aspect: cam.aspect, ..i.cam };
+        mesh::draw(cv, &c, c.pos, i.mesh, Some(0.28), &|s| i.room.light(s, i.shadow, c.pos));
+    }
+    if let Some((f, wind)) = ov.field {
+        let from = field::place(cam.pos);
+        if from.mag() < 7000.0 {
+            if from.mag() < 1200.0 {
+                // (nearer than the grass is the room itself)
+                let from_door = if ov.room.is_some() { 5.5 } else { 0.0 };
+                shade_ground(cv, cam, 0.72, (from_door, 1300.0), &|p| f.shadow.sun(field::place(p), Vec3::new(0.0, 0.0, 0.0)));
+            }
+            let c = Camera { fwd: field::to_club(cam.fwd), right: field::to_club(cam.right), up: field::to_club(cam.up), ..*cam };
+            let light = |s: &Spot| daylight(scene, s, f.sun, f.shadow.sun(s.p, s.n), field::to_world(s.p - from), cam.pos.y);
+            mesh::draw(cv, &c, from, &f.yard, None, &light);
+            if ov.room.is_none() {
+                mesh::draw(cv, &c, from, &f.house, None, &light);
+            }
+            if from.mag() < 1500.0 {
+                mesh::draw(cv, &c, from, &f.sock(wind, scene.time), None, &light);
+            }
+        }
+    }
+    if let Some(course) = ov.course {
+        draw_rings(cv.img, cv.depth, cv.w, cv.h, cam, course);
+    }
+    if let Some(g) = ov.ghost {
+        draw_ghost(cv, scene, cam, g, ov.glider);
+    }
+    if let Some(g) = ov.glider {
+        // its shadow on the ground, to judge the height by
+        if g.agl(scene.terrain) < 400.0 {
+            let zero = Vec3::new(0.0, 0.0, 0.0);
+            let mut sh = Shadow::new(zero, 9.0, scene.sun, 160);
+            sh.cast(&craft_mesh(g, zero));
+            let far = (rel(cam, g.pos)).mag() + 1200.0;
+            shade_ground(cv, cam, 0.6, (0.0, far), &|p| sh.sun(Vec3::new(wrap_delta(g.pos.x, p.x), p.y - g.pos.y, wrap_delta(g.pos.z, p.z)), zero));
+        }
+        draw_craft(cv, scene, cam, g);
+    }
+}
+
+/// Darken the land where `sun` (of a place in the world) says the light does
+/// not reach, between `near` and `far` metres off.
+fn shade_ground(cv: &mut Canvas, cam: &Camera, k: f64, (near, far): (f64, f64), sun: &(dyn Fn(Vec3) -> f64 + Sync)) {
+    let (w, h) = (cv.w, cv.h);
+    let rows = h.div_ceil(cv.threads).max(1);
+    std::thread::scope(|s| {
+        for (j, (img, depth)) in cv.img.chunks_mut(rows * w).zip(cv.depth.chunks(rows * w)).enumerate() {
+            s.spawn(move || {
+                for (i, (c, &z)) in img.iter_mut().zip(depth).enumerate() {
+                    if z as f64 > far || (z as f64) < near {
+                        continue;
+                    }
+                    let (x, y) = ((i % w) as f64 + 0.5, (j * rows + i / w) as f64 + 0.5);
+                    let d = cam.fwd + cam.right * ((x / w as f64 * 2.0 - 1.0) * cam.tan_y * cam.aspect) + cam.up * ((1.0 - y / h as f64 * 2.0) * cam.tan_y);
+                    let f = (1.0 - k * (1.0 - sun(cam.pos + d * z as f64))) as f32;
+                    if f < 1.0 {
+                        *c = c.map(|v| v * f);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The light out of doors on a point of a thing: as the land's, with the
+/// same haze. `d` is from the eye to it, in the world.
+fn daylight(scene: &Scene, s: &Spot, sun: Vec3, reach: f64, d: Vec3, eye_y: f64) -> Rgb {
+    let c = crate::club::pattern(s);
+    let l = SUN * (s.n.dot(sun).max(0.0) * reach) + mix(HORIZON, ZENITH, 0.5) * ((0.55 + 0.45 * s.n.y) * 0.62 * s.open);
+    let mut c = mul(Vec3::new(c[0] as f64, c[1] as f64, c[2] as f64), l);
+    let far = d.mag();
+    let d = d / far.max(1e-6);
+    if s.m == Mat::Gloss {
+        // the sky in it
+        c = c + mix(HORIZON, ZENITH, 0.4) * (0.12 + 0.3 * s.n.y.max(0.0));
+    }
+    rgb(scene.fog(c, Vec3::new(0.0, eye_y, 0.0), d, far, eye_y + d.y * far))
+}
+
+/// The craft's own axes: its right, its up and its nose.
+fn axes(g: &Glider) -> (Vec3, Vec3, Vec3) {
     let fwd = Vec3::new(g.yaw.sin() * g.pitch.cos(), g.pitch.sin(), g.yaw.cos() * g.pitch.cos());
     let r0 = Vec3::new(0.0, 1.0, 0.0).cross(fwd).normalize();
     let u0 = fwd.cross(r0);
     let (s, c) = g.bank.sin_cos();
-    let right = r0 * c - u0 * s;
-    let up = u0 * c + r0 * s;
-    let base = rel(cam, g.pos);
+    (r0 * c - u0 * s, u0 * c + r0 * s, fwd)
+}
+
+/// The craft as it flies now, with its middle at `at`.
+fn craft_mesh(g: &Glider, at: Vec3) -> Mesh {
+    let mut m = Mesh::default();
+    if g.craft == Craft::Sailplane {
+        let (r, u, f) = axes(g);
+        let turn = |p: Vec3| r * p.x + u * p.y + f * p.z;
+        m.put_by(&field::sailplane([0.7, 0.06, 0.04]), |p| turn(p) + at, turn);
+    } else {
+        for (v, c) in craft_tris(g, at) {
+            m.flat(v, rgb(c), Mat::Plain);
+        }
+    }
+    m
+}
+
+fn draw_craft(cv: &mut Canvas, scene: &Scene, cam: &Camera, g: &Glider) {
+    if g.craft != Craft::Sailplane {
+        draw_glider(cv.img, cv.depth, cv.w, cv.h, cam, g, scene.sun);
+        return;
+    }
+    let zero = Vec3::new(0.0, 0.0, 0.0);
+    mesh::draw(cv, cam, zero, &craft_mesh(g, rel(cam, g.pos)), None, &|s| daylight(scene, s, scene.sun, 1.0, s.p, cam.pos.y));
+}
+
+/// A craft that is all cloth and lines: a few flat triangles.
+fn draw_glider(img: &mut [Rgb], depth: &mut [f32], pw: usize, ph: usize, cam: &Camera, g: &Glider, sun: Vec3) {
+    for (v, alb) in craft_tris(g, rel(cam, g.pos)) {
+        let n = (v[1] - v[0]).cross(v[2] - v[0]).normalize();
+        let lit = 0.35 + 1.6 * n.dot(sun).abs();
+        let col = rgb(alb * lit);
+        fill_tri(img, depth, pw, ph, cam, v, col);
+        // the edges too, so a thin wing seen edge-on stays whole
+        for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
+            line3(img, depth, pw, ph, cam, a, b, col);
+        }
+    }
+}
+
+fn craft_tris(g: &Glider, base: Vec3) -> Vec<([Vec3; 3], Vec3)> {
+    let (right, up, fwd) = axes(g);
     let at = |x: f64, y: f64, z: f64| base + right * x + up * y + fwd * z;
     let white = Vec3::new(0.82, 0.82, 0.8);
     let red = Vec3::new(0.7, 0.06, 0.04);
-    let canopy = Vec3::new(0.05, 0.08, 0.12);
     let suit = Vec3::new(0.95, 0.42, 0.05);
     let dark = Vec3::new(0.08, 0.08, 0.1);
-    let tris: Vec<([Vec3; 3], Vec3)> = match g.craft {
-        Craft::Sailplane => vec![
-            // wings, with a little dihedral, red tips
-            ([at(-6.2, 0.25, 0.35), at(0.0, 0.0, 0.5), at(0.0, 0.0, -0.45)], white),
-            ([at(-6.2, 0.25, 0.35), at(0.0, 0.0, -0.45), at(-6.2, 0.25, -0.1)], white),
-            ([at(6.2, 0.25, 0.35), at(0.0, 0.0, 0.5), at(0.0, 0.0, -0.45)], white),
-            ([at(6.2, 0.25, 0.35), at(0.0, 0.0, -0.45), at(6.2, 0.25, -0.1)], white),
-            ([at(-6.2, 0.25, 0.35), at(-7.6, 0.4, 0.2), at(-6.2, 0.25, -0.1)], red),
-            ([at(-7.6, 0.4, 0.2), at(-7.6, 0.4, -0.15), at(-6.2, 0.25, -0.1)], red),
-            ([at(6.2, 0.25, 0.35), at(7.6, 0.4, 0.2), at(6.2, 0.25, -0.1)], red),
-            ([at(7.6, 0.4, 0.2), at(7.6, 0.4, -0.15), at(6.2, 0.25, -0.1)], red),
-            // fuselage: top, sides
-            ([at(0.0, 0.1, 3.4), at(-0.35, 0.0, 0.8), at(0.35, 0.0, 0.8)], white),
-            ([at(-0.35, 0.0, 0.8), at(0.35, 0.0, 0.8), at(0.0, 0.15, -4.4)], white),
-            ([at(0.0, 0.1, 3.4), at(0.0, -0.45, 1.0), at(0.0, -0.1, -4.4)], white),
-            ([at(-0.3, 0.05, 2.6), at(0.3, 0.05, 2.6), at(0.0, 0.42, 1.1)], canopy),
-            // tail: fin and tailplane
-            ([at(0.0, 0.15, -3.6), at(0.0, 1.35, -4.4), at(0.0, 0.15, -4.5)], white),
-            ([at(-1.3, 1.35, -4.2), at(1.3, 1.35, -4.2), at(0.0, 1.35, -4.6)], red),
-        ],
+    match g.craft {
+        // (built of rings instead: `field::sailplane`)
+        Craft::Sailplane => Vec::new(),
         Craft::HangGlider => vec![
             // the delta: nose forward, swept to the tips, a keel down the middle
             ([at(0.0, 1.6, 1.6), at(-5.0, 1.75, -1.2), at(0.0, 1.5, -1.0)], red),
@@ -630,16 +743,6 @@ fn draw_glider(img: &mut [Rgb], depth: &mut [f32], pw: usize, ph: usize, cam: &C
             ([at(-0.35, 0.0, -0.4), at(0.35, 0.0, -0.4), at(0.0, 0.0, -1.0)], dark),
             ([at(-0.12, 0.08, 0.95), at(0.12, 0.08, 0.95), at(0.0, 0.1, 0.65)], dark),
         ],
-    };
-    for (v, alb) in tris {
-        let n = (v[1] - v[0]).cross(v[2] - v[0]).normalize();
-        let lit = 0.35 + 1.6 * n.dot(sun).abs();
-        let col = rgb(alb * lit);
-        fill_tri(img, depth, pw, ph, cam, v, col);
-        // the edges too, so a thin wing seen edge-on stays whole
-        for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
-            line3(img, depth, pw, ph, cam, a, b, col);
-        }
     }
 }
 
@@ -716,11 +819,16 @@ mod tests {
                 return;
             }
         };
+        gpu.rich = false;
         let sun = Vec3::new(-0.42, 0.62, 0.66).normalize();
         let air = Air::new(&terrain, sun, 6.7);
         let scene = Scene::new(&terrain, &air, sun, 40.0);
         let r = Renderer::new(Blitter::Half);
         let (lake, club) = ((0.50 * SIZE, 0.35 * SIZE), (terrain::AIRFIELD.0 * SIZE, terrain::AIRFIELD.1 * SIZE));
+        let woods = {
+            let (x, z) = (0..4000).map(|i| (9000.0 + (i % 50) as f64 * 40.0, 9000.0 + (i / 50) as f64 * 60.0)).find(|&(x, z)| (0..6).all(|k| { let (x, z) = (x - 15.0 * k as f64, z + 50.0 * k as f64); terrain::forest(x, terrain.height(x, z), z, terrain.normal(x, z).y) > 0.8 })).unwrap();
+            Vec3::new(x, terrain.height(x, z), z)
+        };
         // over the club, low over the lake, up at the range, down the
         // gorge, and off the edge of the land where it wraps
         let views = [
@@ -729,15 +837,26 @@ mod tests {
             (Vec3::new(9500.0, 1500.0, 9000.0), Vec3::new(-1.0, 0.25, 0.1), -0.6),
             (Vec3::new(8200.0, 2700.0, 6900.0), Vec3::new(1.0, -0.4, 0.0), 0.0),
             (Vec3::new(20.0, 2200.0, SIZE - 20.0), Vec3::new(-0.5, -0.2, 0.8), 0.0),
+            // along the wooded slopes, and from the ground at the club
+            (woods + Vec3::new(0.0, 60.0, 0.0), Vec3::new(-0.3, -0.12, 1.0), 0.0),
+            (Vec3::new(club.0 + 90.0, terrain::AIRFIELD_H + 2.0, club.1), Vec3::new(-0.94, 0.08, -0.34), 0.0),
         ];
         let (w, h) = (200, 112);
         for (i, (pos, fwd, roll)) in views.into_iter().enumerate() {
             let mut cam = Camera::new(pos, fwd, roll, 62.0);
             cam.aspect = w as f64 / h as f64;
+            let mut rich = Vec::new();
             let (a, da) = r.pass(&scene, &cam, w, h, None);
             let (b, db) = gpu.pass(&scene, &cam, (w, h), 0, 1).unwrap();
+            if std::env::var("COMPARE").is_ok() {
+                gpu.rich = true;
+                let t = std::time::Instant::now();
+                rich = gpu.pass(&scene, &cam, (w, h), 0, 8).unwrap().0;
+                println!("rich: {:.1} ms a sample", t.elapsed().as_secs_f64() * 125.0);
+                gpu.rich = false;
+            }
             if let Ok(dir) = std::env::var("COMPARE") {
-                for (name, img) in [("cpu", &a), ("gpu", &b)] {
+                for (name, img) in [("cpu", &a), ("gpu", &b), ("rich", &rich)] {
                     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
                     out.extend(img.iter().flat_map(|&c| tonemap(c, 1.0)));
                     std::fs::write(format!("{dir}/view{i}-{name}.ppm"), out).unwrap();

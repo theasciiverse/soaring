@@ -12,14 +12,17 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::air::{wrap_delta, Air};
 use crate::audio::{Live, Sfx};
 use crate::blit::Blitter;
+use crate::board::{self, Flown, Tally, Try};
 use crate::camera::Camera;
+use crate::club::{self, Club, Place, Room, PLACES};
 use crate::course::Course;
+use crate::field::{self, Field};
 use crate::ghost::Ghost;
 use crate::glider::{Controls, Craft, Glider, State};
 use crate::math::Vec3;
 use crate::pad::{Button, PadState};
-use crate::render::{Overlay, Renderer, Scene};
-use crate::score::{self, Ending, Outcome, Progress, Score};
+use crate::render::{Inside, Overlay, Renderer, Scene};
+use crate::score::{self, thousands, Ending, Outcome, Progress, Score};
 use crate::terrain::Terrain;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -120,8 +123,14 @@ pub struct App {
     pad: PadState,
     /// A stick held up or down in a menu: which way, and when it moves on.
     nav: Option<(i32, Instant)>,
-    /// The title's camera, circling the craft.
-    orbit: f64,
+    /// The clubhouse, between flights.
+    pub club: Option<Club>,
+    /// Its room, built when first looked at.
+    room: Option<Room>,
+    field: Field,
+    /// An open flight: no rings, the whole valley to fly in.
+    pub open: bool,
+    tally: Tally,
     pub score: Score,
     /// The bests and the settings; saved only when it has a file (the
     /// game itself, not the tests).
@@ -173,10 +182,14 @@ impl App {
             ghost: None,
             run: Ghost::default(),
             quit: false,
-            menu: Some(Menu { kind: MenuKind::Title, sel: 0 }),
+            menu: None,
             pad: PadState::default(),
             nav: None,
-            orbit: 0.0,
+            club: Some(Club::default()),
+            room: None,
+            field: Field::new(sun),
+            open: false,
+            tally: Tally::default(),
             score: Score::default(),
             progress: Progress::default(),
             outcome: None,
@@ -204,7 +217,37 @@ impl App {
     }
 
     pub fn restart(&mut self) {
-        self.start(self.chosen());
+        if self.open {
+            self.start_open(self.chosen());
+        } else {
+            self.start(self.chosen());
+        }
+    }
+
+    /// A flight with no rings: off tow over the club, to go anywhere.
+    pub fn start_open(&mut self, craft: Craft) {
+        self.start(craft);
+        self.open = true;
+        self.course.rings.clear();
+        self.course.bonus.clear();
+        self.course.bonus_got.clear();
+        self.ghost = None;
+        self.say("An open flight: no rings, just the valley. Look for a cloud.", 6.0);
+    }
+
+    /// Back to the clubhouse.
+    pub fn enter_club(&mut self) {
+        info!("the clubhouse");
+        self.menu = None;
+        self.help = false;
+        self.held.clear();
+        self.ended = None;
+        self.msg.clear();
+        self.score.popup = None;
+        // (the board may have won a medal since the room was last seen)
+        self.room = None;
+        self.club = Some(Club::default());
+        self.renderer.reset();
     }
 
     /// A new flight in this craft.
@@ -224,6 +267,10 @@ impl App {
             Craft::Wingsuit | Craft::Canopy => Course::wingsuit(&self.terrain, &air),
         };
         self.air = air;
+        self.club = None;
+        self.menu = None;
+        self.open = false;
+        self.tally = Tally::default();
         let (pos, yaw) = self.course.start;
         self.glider = Glider::new(craft, pos, yaw);
         self.time = 0.0;
@@ -290,6 +337,12 @@ impl App {
         if self.menu.is_some() || self.help {
             if key.kind != KeyEventKind::Release {
                 self.menu_key(key.code);
+            }
+            return;
+        }
+        if self.club.is_some() {
+            if key.kind != KeyEventKind::Release {
+                self.club_key(key.code);
             }
             return;
         }
@@ -360,7 +413,7 @@ impl App {
 
     /// How close the rock is: the height above the ground, or the
     /// distance to a wall either side, whichever is nearer.
-    fn clearance(&self) -> f64 {
+    pub fn clearance(&self) -> f64 {
         let g = &self.glider;
         let t = &self.terrain;
         let right = Vec3::new(g.yaw.cos(), 0.0, -g.yaw.sin());
@@ -398,12 +451,21 @@ impl App {
             from_mark,
             sink: g.touchdown,
         };
-        let mut o = score::outcome(&self.score, &e);
-        self.progress.record(self.chosen(), &mut o);
+        let flown = Flown { tally: self.tally, craft: self.chosen(), safe: crashed.is_none(), on_strip: e.on_strip, from_mark, streak: self.score.best_streak, proximity: self.score.proximity };
+        let mut o = if self.open {
+            let n = self.progress.flights(self.chosen()) + 1;
+            self.progress.set(&format!("{}.flights", score::key(self.chosen())), n);
+            score::open_outcome(self.tally.up, self.tally.gain, self.tally.far, &e)
+        } else {
+            let mut o = score::outcome(&self.score, &e);
+            self.progress.record(self.chosen(), &mut o);
+            o
+        };
+        o.medals = board::enter(&mut self.progress, &flown);
         // the best run becomes the ghost for the next one
         self.run.record(self.time, &self.glider, true);
         self.run.total = o.total;
-        if !self.run.rings.is_empty() && self.ghost.as_ref().is_none_or(|b| o.total > b.total) {
+        if !self.open && !self.run.rings.is_empty() && self.ghost.as_ref().is_none_or(|b| o.total > b.total) {
             if let Some(p) = self.progress.ghost_path(self.chosen()) {
                 self.run.save(&p);
             }
@@ -505,10 +567,12 @@ impl App {
         if self.sound == Sound::Off || self.paused || self.help {
             return Live::default();
         }
-        if let Some(m) = &self.menu {
-            // a breeze round the title, and quiet over the others
-            let wind = if m.kind == MenuKind::Title { 0.12 } else { 0.0 };
-            return Live { wind, bright: 0.05, ..Live::default() };
+        if self.club.is_some() {
+            // a breeze through the clubhouse door
+            return Live { wind: 0.07, bright: 0.05, ..Live::default() };
+        }
+        if self.menu.is_some() {
+            return Live::default();
         }
         match g.state {
             State::Crashed(_) => return Live::default(),
@@ -582,6 +646,110 @@ impl App {
         self.menu = Some(Menu { kind, sel: 0 });
     }
 
+    fn club_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Left | KeyCode::Char('a') | KeyCode::BackTab => self.club_turn(-1),
+            KeyCode::Right | KeyCode::Char('d') | KeyCode::Tab => self.club_turn(1),
+            KeyCode::Up | KeyCode::Char('w') => self.club_up_down(-1),
+            KeyCode::Down | KeyCode::Char('s') => self.club_up_down(1),
+            KeyCode::Enter | KeyCode::Char(' ') => self.club_act(),
+            KeyCode::Esc | KeyCode::Backspace => self.club_back(),
+            KeyCode::Char('q') => {
+                if self.club.as_ref().is_some_and(|c| c.close) {
+                    self.club_back();
+                } else {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::F(1) => self.help = true,
+            KeyCode::Char('n') => self.next_drawing(),
+            KeyCode::Char('x') => self.next_sound(),
+            KeyCode::Char(c @ '1'..='4') => self.start(Craft::ALL[c as usize - '1' as usize]),
+            _ => {}
+        }
+    }
+
+    /// Turn to the next thing in the room.
+    fn club_turn(&mut self, d: i32) {
+        let Some(c) = self.club.as_mut() else { return };
+        c.at = (c.at as i32 + d).rem_euclid(PLACES.len() as i32) as usize;
+        c.close = false;
+        c.page = 0;
+        self.sfx.push(Sfx::Click);
+    }
+
+    /// Up and down: along the board's challenges, or closer and back.
+    fn club_up_down(&mut self, d: i32) {
+        let Some(c) = self.club.as_mut() else { return };
+        if c.close && c.place() == Place::Board {
+            c.page = (c.page as i32 + d).rem_euclid(board::ALL.len() as i32) as usize;
+            self.sfx.push(Sfx::Click);
+        } else if d < 0 && !c.close {
+            self.club_act();
+        } else if d > 0 {
+            self.club_back();
+        }
+    }
+
+    fn club_back(&mut self) {
+        let Some(c) = self.club.as_mut() else { return };
+        if c.close {
+            c.close = false;
+            c.page = 0;
+            self.sfx.push(Sfx::Click);
+        } else {
+            self.open_menu(MenuKind::Title);
+        }
+    }
+
+    /// Talk to who is there, read what is there, or go through the door.
+    fn club_act(&mut self) {
+        let Some(c) = self.club.as_mut() else { return };
+        let at = c.place();
+        self.sfx.push(Sfx::Click);
+        if !c.close {
+            c.page = 0;
+            c.said = 0.0;
+            if at == Place::Door {
+                self.open_menu(MenuKind::Title);
+            } else {
+                c.close = true;
+            }
+            return;
+        }
+        if at.talks() {
+            c.page += 1;
+            c.said = 0.0;
+            if c.page >= club::lines(at, &self.progress).len() {
+                c.close = false;
+                c.page = 0;
+            }
+        } else if at == Place::Board {
+            match board::ALL[c.page].how {
+                Try::Open(craft) => self.start_open(craft),
+                Try::Rings(craft) => self.start(craft),
+                Try::Choose => self.open_menu(MenuKind::Title),
+            }
+        } else {
+            c.close = false;
+        }
+    }
+
+    /// Turn to a place in the club by name and go up to it, for pictures.
+    pub fn look_at(&mut self, name: &str) {
+        if self.club.is_none() {
+            self.enter_club();
+        }
+        let c = self.club.as_mut().unwrap();
+        c.t = 7.3;
+        if let Some(i) = PLACES.iter().position(|p| format!("{p:?}").eq_ignore_ascii_case(name)) {
+            c.at = i;
+            c.close = true;
+            c.said = 1.1;
+        }
+        c.settle();
+    }
+
     /// A key in a menu, or with the help showing.
     fn menu_key(&mut self, code: KeyCode) {
         if self.help {
@@ -644,7 +812,7 @@ impl App {
                 self.restart();
             }
             Some(Item::Fly(c)) => self.fly(c),
-            Some(Item::Choose) => self.open_menu(MenuKind::Title),
+            Some(Item::Choose) => self.enter_club(),
             Some(Item::Help) => self.help = true,
             Some(Item::Quit) => self.quit = true,
             Some(_) => self.menu_change(),
@@ -655,15 +823,14 @@ impl App {
     fn menu_back(&mut self) {
         match self.menu.as_ref().map(|m| m.kind) {
             Some(MenuKind::Pause) => self.menu = None,
-            Some(MenuKind::Results) => self.open_menu(MenuKind::Title),
-            Some(MenuKind::Title) => self.quit = true,
+            Some(MenuKind::Results) => self.enter_club(),
+            Some(MenuKind::Title) => self.menu = None,
             None => {}
         }
     }
 
     /// Leave the menu for a new flight in this craft.
     fn fly(&mut self, craft: Craft) {
-        self.menu = None;
         self.start(craft);
     }
 
@@ -671,7 +838,7 @@ impl App {
     /// stick and held buttons in update.
     pub fn on_pad(&mut self, st: PadState) {
         let pressed = st.pressed.clone();
-        let y = st.y;
+        let (st_x, y) = (st.x, st.y);
         self.pad = st;
         if self.help {
             if pressed.iter().any(|b| matches!(b, Button::South | Button::East | Button::Select | Button::Start)) {
@@ -700,15 +867,54 @@ impl App {
                 match b {
                     Button::Left | Button::Right => self.menu_change(),
                     Button::South => self.menu_choose(),
-                    Button::East | Button::Start => {
-                        if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Pause) {
-                            self.menu = None;
-                        }
-                    }
+                    Button::East | Button::Start => self.menu_back(),
                     Button::Select => self.help = true,
                     _ => {}
                 }
                 if self.menu.is_none() || self.help {
+                    break;
+                }
+            }
+            return;
+        }
+        if self.club.is_some() {
+            // (the d-pad is in the stick's x and y)
+            let (dx, dy) = (st_x, y);
+            let dir = if dx < -0.6 { -1 } else if dx > 0.6 { 1 } else if dy < -0.6 { -2 } else if dy > 0.6 { 2 } else { 0 };
+            let now = Instant::now();
+            let go = match self.nav {
+                _ if dir == 0 => {
+                    self.nav = None;
+                    false
+                }
+                Some((d, at)) if d == dir => {
+                    let due = now >= at;
+                    if due {
+                        self.nav = Some((dir, now + Duration::from_millis(220)));
+                    }
+                    due
+                }
+                _ => {
+                    self.nav = Some((dir, now + Duration::from_millis(420)));
+                    true
+                }
+            };
+            if go {
+                if dir.abs() == 1 {
+                    self.club_turn(dir);
+                } else if self.club.as_ref().is_some_and(|c| c.close && c.place() == Place::Board) {
+                    self.club_up_down(dir.signum());
+                }
+            }
+            for b in pressed {
+                match b {
+                    Button::South => self.club_act(),
+                    Button::East => self.club_back(),
+                    Button::Start => self.open_menu(MenuKind::Title),
+                    Button::Select => self.help = true,
+                    _ => {}
+                }
+                if self.menu.is_some() || self.help || self.club.is_none() {
                     break;
                 }
             }
@@ -735,8 +941,10 @@ impl App {
     pub fn update(&mut self, dt: f64) {
         let now = Instant::now();
         self.held.retain(|_, until| *until > now);
-        if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Title) {
-            self.orbit += dt * 0.12;
+        if let Some(c) = self.club.as_mut() {
+            // (the club goes on behind the menu)
+            c.update(dt);
+            return;
         }
         if self.menu.is_none() && self.ended.is_some_and(|t| t.elapsed() > Duration::from_millis(2500)) {
             self.ended = None;
@@ -762,6 +970,12 @@ impl App {
             let p0 = self.glider.pos;
             self.glider.update(h, &c, &self.air, &self.terrain, self.time);
             self.time += h;
+            if self.glider.state == State::Flying {
+                self.tally.fly(self.glider.pos, h);
+                if let Some(why) = field::hits(self.glider.pos) {
+                    self.glider.state = State::Crashed(why);
+                }
+            }
             if self.course.check_bonus(p0, self.glider.pos) {
                 self.score.bonus_ring();
                 self.sfx.push(Sfx::Bonus);
@@ -809,7 +1023,7 @@ impl App {
             info!("glider {:?}", self.glider.state);
             match self.glider.state {
                 State::Landed => {
-                    if self.course.done() && self.glider.on_airfield() {
+                    if !self.open && self.course.done() && self.glider.on_airfield() {
                         let t = self.time - self.course_start;
                         self.finished = Some(t);
                         let n = self.course.rings.len();
@@ -841,24 +1055,12 @@ impl App {
     }
 
     pub fn camera(&self) -> Camera {
+        if let Some(c) = &self.club {
+            return c.world();
+        }
         let g = &self.glider;
         let f = g.forward();
         let shake = if self.paused { 0.0 } else { g.shake * 0.35 * ((self.time * 23.0).sin() + (self.time * 17.0).cos()) };
-        if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Title) {
-            // circle the craft, slowly
-            let a = g.yaw + 2.4 + self.orbit;
-            let r = if g.craft == Craft::Sailplane { 34.0 } else { 18.0 };
-            let mut pos = g.pos + Vec3::new(a.sin() * r, r * 0.22, a.cos() * r);
-            let ground = self.terrain.height(pos.x, pos.z);
-            if pos.y < ground + 3.0 {
-                pos.y = ground + 3.0;
-            }
-            let d = Vec3::new(wrap_delta(pos.x, g.pos.x), g.pos.y - pos.y, wrap_delta(pos.z, g.pos.z));
-            // look past it, so it sits beside the menu rather than behind it
-            let k: f64 = 0.36;
-            let dir = Vec3::new(d.x * k.cos() - d.z * k.sin(), d.y, d.x * k.sin() + d.z * k.cos());
-            return Camera::new(pos, dir, 0.0, 62.0);
-        }
         match self.view {
             View::Chase => {
                 let mut pos = g.pos + self.cam_offset;
@@ -882,21 +1084,35 @@ impl App {
 
     pub fn moving(&self) -> bool {
         self.menu.is_some()
+            || self.club.is_some()
             || !self.paused && !self.help && !matches!(self.glider.state, State::Crashed(_)) && !(self.glider.state == State::Landed && self.glider.v <= 0.0)
     }
 
-    pub fn draw(&mut self, buf: &mut Buffer, area: Rect) {
+    /// Call `f` with the renderer and all there is to draw now.
+    fn with_view<T>(&mut self, f: impl FnOnce(&mut Renderer, &Scene, &Camera, &Overlay) -> T) -> T {
         let cam = self.camera();
+        if let Some(c) = &self.club {
+            let room = self.room.get_or_insert_with(|| Room::new(&self.field, &self.progress));
+            let (mesh, shadow) = room.scene(c);
+            let scene = Scene::new(&self.terrain, &self.air, self.sun, c.t);
+            let ov = Overlay { course: None, glider: None, ghost: None, field: Some((&self.field, self.air.wind_at(c.t))), room: Some(Inside { room, mesh: &mesh, shadow: &shadow, cam: c.camera() }) };
+            return f(&mut self.renderer, &scene, &cam, &ov);
+        }
+        let ghost = self.ghost_now();
         let scene = Scene::new(&self.terrain, &self.air, self.sun, self.time);
-        let title = self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Title);
-        let ghost = if title { None } else { self.ghost_now() };
-        let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase || title).then_some(&self.glider), ghost: ghost.as_ref() };
-        self.renderer.draw(buf, area, &scene, &cam, &ov);
-        if !title {
+        let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase).then_some(&self.glider), ghost: ghost.as_ref(), field: Some((&self.field, self.air.wind_at(self.time))), room: None };
+        f(&mut self.renderer, &scene, &cam, &ov)
+    }
+
+    pub fn draw(&mut self, buf: &mut Buffer, area: Rect) {
+        self.with_view(|r, scene, cam, ov| r.draw(buf, area, scene, cam, ov));
+        if self.club.is_none() {
             if self.map {
                 self.minimap(buf, area);
             }
             self.hud(buf, area);
+        } else if self.menu.is_none() && !self.help {
+            self.draw_club(buf, area);
         }
         if self.menu.is_some() && !self.help {
             self.draw_menu(buf, area);
@@ -906,13 +1122,159 @@ impl App {
         }
     }
 
+    /// Over the clubhouse: what is turned to, what they say, and the board
+    /// or the logbook when it is read.
+    fn draw_club(&self, buf: &mut Buffer, area: Rect) {
+        let Some(c) = &self.club else { return };
+        if area.width < 20 || area.height < 6 {
+            return;
+        }
+        let at = c.place();
+        let st = Style::default().bg(Color::Rgb(10, 18, 28)).fg(Color::Rgb(205, 215, 225));
+        let dim = st.fg(Color::Rgb(130, 145, 160));
+        let gold = st.fg(Color::Rgb(255, 210, 120)).add_modifier(Modifier::BOLD);
+        let bar = Style::default().bg(Color::Rgb(8, 14, 22)).fg(Color::Rgb(120, 135, 150));
+        let centre = |buf: &mut Buffer, y: u16, s: &str, style: Style| {
+            let n = (s.chars().count() as u16).min(area.width);
+            buf.set_stringn(area.x + (area.width - n) / 2, y, s, n as usize, style);
+        };
+        let hint = match (c.close, at) {
+            (true, Place::Board) => " ↑↓ choose  Enter or A fly for it  Esc back ",
+            (true, Place::Logbook) => " Esc back ",
+            (true, _) => " Enter or A go on  Esc back ",
+            _ => " ←→ look round  Enter or A choose  1-4 fly  h help  q quit ",
+        };
+        centre(buf, area.bottom() - 1, hint, bar);
+        if !c.close {
+            // a marker over what is turned to
+            let mut cam = c.camera();
+            cam.aspect = area.width as f64 / (area.height as f64 * crate::render::CELL_ASPECT);
+            if let Some((x, y, _)) = cam.project_rel(at.mark() - cam.pos) {
+                let (x, y) = ((x + 1.0) * 0.5 * area.width as f64, (1.0 - y) * 0.5 * area.height as f64);
+                if x >= 0.0 && y >= 0.0 && x < area.width as f64 && y < area.height as f64 - 4.0 {
+                    if let Some(cell) = buf.cell_mut(Position::new(area.x + x as u16, area.y + y as u16)) {
+                        cell.set_char('▼').set_style(gold.bg(Color::Rgb(30, 34, 40)));
+                    }
+                }
+            }
+            centre(buf, area.y, " S O A R I N G ", gold);
+            let y = area.bottom().saturating_sub(3);
+            centre(buf, y, &format!(" ◀ {} ▶ ", at.name()), gold);
+            centre(buf, y + 1, &format!(" {}  (Enter: {}) ", at.about(), at.act()), st);
+            return;
+        }
+        let panel = |buf: &mut Buffer, w: u16, h: u16, low: bool| {
+            let (w, h) = (w.min(area.width), h.min(area.height - 1));
+            let x0 = area.x + (area.width - w) / 2;
+            let y0 = if low { area.bottom() - 1 - h } else { area.y + (area.height - 1 - h) / 2 };
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    if let Some(c) = buf.cell_mut(Position::new(x, y)) {
+                        c.set_char(' ').set_style(st);
+                    }
+                }
+            }
+            Rect::new(x0, y0, w, h)
+        };
+        // text inside a panel, cut to it
+        let put = |buf: &mut Buffer, r: Rect, x: u16, y: u16, s: &str, style: Style| {
+            if y < r.height && x < r.width {
+                buf.set_stringn(r.x + x, r.y + y, s, (r.width - x) as usize, style);
+            }
+        };
+        match at {
+            Place::Board => {
+                let p = &self.progress;
+                let r = panel(buf, 74, board::ALL.len() as u16 + 8, false);
+                put(buf, r, 3, 1, "THE CHALLENGE BOARD", gold);
+                let sum = match board::badge(p) {
+                    Some(b) => format!("{} of 24   your badge: {b}", board::count(p)),
+                    None => format!("{} of 24", board::count(p)),
+                };
+                put(buf, r, r.width.saturating_sub(sum.chars().count() as u16 + 3), 1, &sum, dim);
+                let colours = [Color::Rgb(200, 205, 215), Color::Rgb(255, 195, 70), Color::Rgb(120, 215, 255)];
+                for (i, ch) in board::ALL.iter().enumerate() {
+                    let y = 3 + i as u16;
+                    let on = i == c.page;
+                    let row = if on { st.bg(Color::Rgb(40, 70, 100)).fg(Color::White).add_modifier(Modifier::BOLD) } else { st };
+                    if on {
+                        put(buf, r, 2, y, &" ".repeat(r.width.saturating_sub(4) as usize), row);
+                    }
+                    put(buf, r, 3, y, &format!("{} {}", if on { '▶' } else { ' ' }, ch.name), row);
+                    let won = ch.won(p);
+                    for (j, m) in ch.marks.iter().enumerate() {
+                        let x = 24 + 11 * j as u16;
+                        let has = j < won;
+                        put(buf, r, x, y, if has { "●" } else { "○" }, row.fg(if has { colours[j] } else { Color::Rgb(110, 125, 140) }));
+                        put(buf, r, x + 2, y, &format!("{m:.0} {}", if ch.unit == "points" { "pts" } else { ch.unit }), if has || on { row } else { dim });
+                    }
+                    if let Some(b) = ch.best(p) {
+                        put(buf, r, 58, y, &ch.show(b), row);
+                    }
+                }
+                let ch = &board::ALL[c.page.min(board::ALL.len() - 1)];
+                put(buf, r, 3, 12, ch.does, st.fg(Color::Rgb(255, 225, 140)));
+                let how = match ch.how {
+                    Try::Open(_) => "Enter: an open flight for it, with no rings. Any flight counts.",
+                    Try::Rings(Craft::Wingsuit) => "Enter: jump the gorge.",
+                    Try::Rings(_) => "Enter: fly the sailplane's rings. Any flight counts.",
+                    Try::Choose => "Enter: choose one of the four.",
+                };
+                put(buf, r, 3, 13, how, dim);
+            }
+            Place::Logbook => {
+                let p = &self.progress;
+                let r = panel(buf, 66, 14, false);
+                put(buf, r, 3, 1, "THE LOGBOOK", gold);
+                for (x, s) in [(3, "flight"), (18, "flown"), (26, "stars"), (34, "your best"), (46, "the club's best")] {
+                    put(buf, r, x, 3, s, dim);
+                }
+                for (i, (craft, name)) in Craft::ALL.into_iter().zip(["Sailplane", "Hang glider", "Paraglider", "Wingsuit"]).enumerate() {
+                    let y = 5 + i as u16;
+                    let (who, club) = club::club_best(craft);
+                    put(buf, r, 3, y, name, st);
+                    put(buf, r, 18, y, &format!("{:>5}", p.flights(craft)), st);
+                    let n = p.stars(craft) as usize;
+                    put(buf, r, 26, y, &("★".repeat(n) + &"☆".repeat(3 - n)), st.fg(Color::Rgb(255, 210, 120)));
+                    let best = p.best(craft);
+                    put(buf, r, 34, y, &format!("{:>9}", best.map_or("-".into(), thousands)), st);
+                    // the best on the page, theirs or the player's
+                    match best {
+                        Some(b) if b > club => put(buf, r, 46, y, &format!("{:>7}  you!", thousands(b)), gold),
+                        _ => put(buf, r, 46, y, &format!("{:>7}  {who}", thousands(club)), st),
+                    }
+                }
+                let quote = match board::badge(p) {
+                    None => "\"Go and fly them once.\"  Written inside the cover, long ago.".to_string(),
+                    Some(b) => format!("A {b} badge is pinned inside the cover. It is yours."),
+                };
+                put(buf, r, 3, 11, &quote, st.fg(Color::Rgb(255, 225, 140)));
+            }
+            _ => {
+                let lines = club::lines(at, &self.progress);
+                let Some(text) = lines.get(c.page) else { return };
+                let w = 70.min(area.width);
+                let rows = wrap(text, w.saturating_sub(6) as usize);
+                let r = panel(buf, w, rows.len() as u16 + 4, true);
+                put(buf, r, 3, 1, at.name(), gold);
+                let n = at.name().chars().count() as u16;
+                put(buf, r, 3 + n + 2, 1, at.about(), dim);
+                let of = format!("{}/{}", c.page + 1, lines.len());
+                put(buf, r, r.width.saturating_sub(of.len() as u16 + 3), 1, &of, dim);
+                // the words come as they are said
+                let mut left = (c.said * 60.0) as usize;
+                for (i, l) in rows.iter().enumerate() {
+                    let s: String = l.chars().take(left).collect();
+                    left = left.saturating_sub(l.chars().count());
+                    put(buf, r, 3, 2 + i as u16, &s, st);
+                }
+            }
+        }
+    }
+
     /// Write the view as a PPM picture, w x h pixels.
-    pub fn screenshot(&self, path: &str, w: usize, h: usize) -> std::io::Result<()> {
-        let cam = self.camera();
-        let scene = Scene::new(&self.terrain, &self.air, self.sun, self.time);
-        let ghost = self.ghost_now();
-        let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase).then_some(&self.glider), ghost: ghost.as_ref() };
-        let img = self.renderer.picture(&scene, &cam, &ov, w, h);
+    pub fn screenshot(&mut self, path: &str, w: usize, h: usize) -> std::io::Result<()> {
+        let img = self.with_view(|r, scene, cam, ov| r.picture(scene, cam, ov, w, h));
         let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
         for c in img {
             out.extend_from_slice(&c);
@@ -1094,7 +1456,7 @@ impl App {
         let got = self.course.next.min(self.course.rings.len()) - self.course.missed;
         let missed = if self.course.missed > 0 { format!(" ({} missed)", self.course.missed) } else { String::new() };
         let streak = if self.score.streak >= 2 { format!(" x{:.1}", self.score.mult()) } else { String::new() };
-        let right = format!("{:.0}{streak}  Rings {}/{}{}  {}  ", self.score.total(), got, self.course.rings.len(), missed, clock(elapsed));
+        let right = if self.open { format!("{}  +{:.0} m  {:.1} km ", clock(self.tally.up), self.tally.gain, self.tally.far / 1000.0) } else { format!("{:.0}{streak}  Rings {}/{}{}  {}  ", self.score.total(), got, self.course.rings.len(), missed, clock(elapsed)) };
         let rx = area.right().saturating_sub(right.chars().count() as u16);
         buf.set_string(rx, area.y, &right, bright);
 
@@ -1186,7 +1548,7 @@ impl App {
         let green = st.fg(Color::Rgb(110, 230, 130));
         let items = m.items();
         let w: u16 = 62.min(area.width);
-        let h: u16 = (o.lines.len() + o.asks.len() + items.len() + 11) as u16;
+        let h: u16 = (o.lines.len() + o.asks.len() + o.medals.len() + items.len() + 11 + !o.medals.is_empty() as usize) as u16;
         let h = h.min(area.height);
         let x0 = area.x + area.width.saturating_sub(w) / 2;
         let y0 = area.y + area.height.saturating_sub(h) / 2;
@@ -1206,24 +1568,26 @@ impl App {
         centre(buf, y0 + 1, o.title, gold);
         let n = o.stars as usize;
         let stars: String = ["★"; 3].iter().enumerate().map(|(i, _)| if i < n { "★ " } else { "☆ " }).collect();
-        centre(buf, y0 + 2, stars.trim_end(), gold);
+        centre(buf, y0 + 2, if o.open { "an open flight" } else { stars.trim_end() }, if o.open { dim } else { gold });
         let mut y = y0 + 4;
         for (label, pts) in &o.lines {
             if y >= area.bottom() {
                 break;
             }
             buf.set_string(x0 + 3, y, label, st);
-            let p = format!("{pts:>6}");
-            buf.set_string(x0 + w - 3 - p.len() as u16, y, &p, st);
+            if let Some(pts) = pts {
+                let p = format!("{pts:>6}");
+                buf.set_string((x0 + w).saturating_sub(3 + p.len() as u16), y, &p, st);
+            }
             y += 1;
         }
-        if y < area.bottom() {
+        if y < area.bottom() && !o.open {
             buf.set_string(x0 + 3, y, "Total", gold);
             let p = format!("{:>6}", o.total);
             buf.set_string(x0 + w - 3 - p.len() as u16, y, &p, gold);
         }
         y += 1;
-        let best = if o.new_best { "New best!".to_string() } else { o.best.map_or(String::new(), |b| format!("Best {b}")) };
+        let best = if o.open { String::new() } else if o.new_best { "New best!".to_string() } else { o.best.map_or(String::new(), |b| format!("Best {b}")) };
         centre(buf, y, &best, if o.new_best { green.add_modifier(Modifier::BOLD) } else { dim });
         y += 2;
         for (i, (ask, ok)) in o.asks.iter().enumerate() {
@@ -1232,6 +1596,14 @@ impl App {
             }
             let mark = if *ok { '★' } else { '☆' };
             buf.set_string(x0 + 3, y, format!("{mark} {}. {ask}", i + 1), if *ok { green } else { dim });
+            y += 1;
+        }
+        for (i, (name, mark)) in o.medals.iter().enumerate() {
+            y += (i == 0 && !o.asks.is_empty()) as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            buf.set_string(x0 + 3, y, format!("● On the board: {name}, {mark}"), gold);
             y += 1;
         }
         y += 1;
@@ -1259,7 +1631,7 @@ impl App {
         match it {
             Item::Resume => ("Fly on".into(), "Back to the flight."),
             Item::Again => ("Fly again".into(), "This flight again, from the start."),
-            Item::Choose => ("Another flight".into(), "Back to the start, to choose a craft and a flight."),
+            Item::Choose => ("The clubhouse".into(), "Back to the club: the board, the logbook, and another flight."),
             Item::Fly(Craft::Sailplane) => (self.fly_label("Sailplane", Craft::Sailplane), "Off tow over the club: ridge, thermals and the glide home to the strip."),
             Item::Fly(Craft::HangGlider) => (self.fly_label("Hang glider", Craft::HangGlider), "Off the hill into the wind, along the face, up in a thermal, home."),
             Item::Fly(Craft::Paraglider) => (self.fly_label("Paraglider", Craft::Paraglider), "Off the hill into the wind, along the face, up in a thermal, home."),
@@ -1306,7 +1678,7 @@ impl App {
             }
         }
         let heading = match m.kind {
-            MenuKind::Title => "SOARING",
+            MenuKind::Title => "GO FLYING",
             MenuKind::Pause => "PAUSED",
             MenuKind::Results => "",
         };
@@ -1351,6 +1723,23 @@ impl App {
             buf.set_string(hx, area.bottom() - 1, hint, Style::default().bg(Color::Rgb(8, 14, 22)).fg(Color::Rgb(120, 135, 150)));
         }
     }
+}
+
+/// Text in lines no wider than `w`, broken between words.
+fn wrap(s: &str, w: usize) -> Vec<String> {
+    let mut out: Vec<String> = vec![String::new()];
+    for word in s.split_whitespace() {
+        let line = out.last_mut().unwrap();
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > w {
+            out.push(word.to_string());
+        } else {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+    }
+    out
 }
 
 fn clock(t: f64) -> String {
@@ -1431,6 +1820,7 @@ mod pad_menu {
     #[test]
     fn the_d_pad_moves_the_menu_on_each_press() {
         let mut app = App::new(crate::blit::Blitter::Half, false);
+        app.open_menu(MenuKind::Title);
         let sel = |a: &App| a.menu.as_ref().unwrap().sel;
         for _ in 0..3 {
             press(&mut app, Some(Button::Down));
@@ -1483,6 +1873,73 @@ mod screens {
                 }
             }
         }
+    }
+
+    /// The clubhouse too, wide and close to everything in it, with a board
+    /// full of medals.
+    #[test]
+    fn the_clubhouse_fits_small_terminals() {
+        let mut app = App::new(crate::blit::Blitter::Half, false);
+        for c in &board::ALL {
+            app.progress.set(&format!("board.{}", c.key), if c.near { 1.0 } else { 9999.0 });
+        }
+        for (w, h) in [(80, 24), (60, 17), (30, 9), (20, 6), (8, 3), (1, 1)] {
+            let area = Rect::new(0, 0, w, h);
+            for p in PLACES {
+                app.look_at(&format!("{p:?}"));
+                for close in [false, true] {
+                    app.club.as_mut().unwrap().close = close;
+                    app.draw(&mut Buffer::empty(area), area);
+                }
+            }
+        }
+    }
+
+    /// In at the door, round the room, a talk to its end, and out to fly;
+    /// then an open flight, onto the board, and home again.
+    #[test]
+    fn a_visit_to_the_club() {
+        let mut app = App::new(crate::blit::Blitter::Half, false);
+        let key = |app: &mut App, c: KeyCode| app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
+        let at = |app: &App| app.club.as_ref().map(|c| (c.place(), c.close));
+        assert_eq!(at(&app), Some((Place::Door, false)));
+        key(&mut app, KeyCode::Left);
+        assert_eq!(at(&app), Some((Place::Kit, false)));
+        let pages = club::lines(Place::Kit, &app.progress).len();
+        for _ in 0..pages {
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(at(&app), Some((Place::Kit, true)));
+        }
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(at(&app), Some((Place::Kit, false)), "the talk never ends");
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.menu.is_some());
+        key(&mut app, KeyCode::Esc);
+        assert!(app.menu.is_none() && app.club.is_some() && !app.quit, "Esc left the club");
+        // to the board, and off for "Stay up"
+        while at(&app).unwrap().0 != Place::Board {
+            key(&mut app, KeyCode::Left);
+        }
+        key(&mut app, KeyCode::Enter);
+        for _ in 0..4 {
+            key(&mut app, KeyCode::Down);
+        }
+        key(&mut app, KeyCode::Enter);
+        assert!(app.club.is_none() && app.open && app.course.rings.is_empty());
+        for _ in 0..60 {
+            app.update(1.0 / 60.0);
+        }
+        assert!((app.tally.up - 1.0).abs() < 0.01 && app.tally.far > 10.0, "{:?}", app.tally);
+        app.tally.up = 700.0;
+        app.glider.state = State::Landed;
+        app.end_flight();
+        let o = app.outcome.as_ref().unwrap();
+        assert!(o.open && o.medals == [("Stay up", "silver")], "{:?}", o.medals);
+        assert_eq!(app.progress.best(Craft::Sailplane), None, "an open flight has a score");
+        app.open_menu(MenuKind::Results);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(at(&app), Some((Place::Door, false)));
     }
 
     /// All of the help shows on 80x24.
@@ -1541,6 +1998,94 @@ mod sound_and_ghost {
         app.time -= 0.5;
         app.ghost = Some(run);
         app.screenshot(&path, 640, 360).unwrap();
+    }
+
+    /// `FIELD=dir cargo test --release field_pictures` draws the airfield
+    /// from the air: abeam it, on the way in, and about to touch down.
+    #[test]
+    fn field_pictures() {
+        let Ok(dir) = std::env::var("FIELD") else { return };
+        let mut app = App::new(crate::blit::Blitter::Half, false);
+        app.renderer.use_gpu(&app.terrain);
+        app.start_open(Craft::Sailplane);
+        let mark = app.course.mark.unwrap();
+        let south = std::f64::consts::PI;
+        for (name, x, up, z, yaw) in [("abeam", 330.0, 90.0, 40.0, 4.3), ("final", 0.0, 45.0, 620.0, south), ("flare", 0.0, 5.0, 90.0, south)] {
+            app.glider.pos = mark + Vec3::new(x, up, z);
+            app.glider.yaw = yaw;
+            app.settle_camera();
+            app.screenshot(&format!("{dir}/{name}.ppm"), 640, 360).unwrap();
+        }
+        app.view = View::Cockpit;
+        for (name, at) in [("front", Vec3::new(4.0, 5.0, 75.0)), ("side", Vec3::new(80.0, 25.0, 60.0))] {
+            app.glider.pos = field::origin() + field::to_world(at);
+            let to = field::to_world(Vec3::new(8.0, 0.0, 0.0) - at);
+            app.glider.yaw = to.x.atan2(to.z);
+            app.glider.pitch = (-at.y / 90.0).atan();
+            app.screenshot(&format!("{dir}/{name}.ppm"), 640, 360).unwrap();
+        }
+    }
+
+    /// `TIMES=1 cargo test --release club_times -- --nocapture`: where a
+    /// frame of the clubhouse goes.
+    #[test]
+    fn club_times() {
+        if std::env::var("TIMES").is_err() {
+            return;
+        }
+        let mut app = App::new(crate::blit::Blitter::Octant, false);
+        app.renderer.use_gpu(&app.terrain);
+        app.look_at("wide");
+        let room = Room::new(&app.field, &app.progress);
+        let mut own = Club::default();
+        own.t = 7.3;
+        let c = &own;
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(room.scene(c));
+        }
+        println!("the scene and its shadows {:.1} ms", ms(t) / 20.0);
+        let (mesh, shadow) = room.scene(c);
+        println!("{} triangles in the room, {} outside", mesh.t.len(), app.field.yard.t.len());
+        let from = c.camera().pos;
+        for (w, h) in [(160, 96), (320, 192), (640, 360)] {
+            let mut cam = c.camera();
+            cam.aspect = w as f64 / h as f64;
+            let (mut img, mut depth) = (vec![[0f32; 3]; w * h], vec![f32::INFINITY; w * h]);
+            let mut time = |what: &str, soft: Option<f64>, light: &(dyn Fn(&crate::mesh::Spot) -> [f32; 3] + Sync)| {
+                let t = Instant::now();
+                for _ in 0..10 {
+                    depth.fill(f32::INFINITY);
+                    let mut cv = crate::mesh::Canvas { img: &mut img, depth: &mut depth, w, h, threads: 8 };
+                    crate::mesh::draw(&mut cv, &cam, cam.pos, &mesh, soft, light);
+                }
+                println!("{w}x{h} {what} {:.1} ms", ms(t) / 10.0);
+            };
+            time("shapes alone", None, &|s| s.c);
+            time("and corners", Some(0.28), &|s| s.c);
+            time("and light", Some(0.28), &|s| room.light(s, &shadow, cam.pos));
+            let t = Instant::now();
+            for _ in 0..10 {
+                let mut cv = crate::mesh::Canvas { img: &mut img, depth: &mut depth, w, h, threads: 8 };
+                crate::mesh::draw(&mut cv, &cam, from, &app.field.yard, None, &|s| s.c);
+            }
+            println!("{w}x{h} the yard behind it {:.1} ms", ms(t) / 10.0);
+        }
+        for (w, h) in [(80, 24), (160, 48), (320, 90)] {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            for i in 0..50 {
+                if i == 20 {
+                    println!("{w}x{h} cells, the whole frame:");
+                }
+                let t = Instant::now();
+                app.draw(&mut buf, area);
+                if i >= 20 && i % 10 == 0 {
+                    println!("  {:.1} ms", ms(t));
+                }
+            }
+        }
     }
 
     /// The second time round, the first run's recording is where the craft

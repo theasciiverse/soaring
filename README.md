@@ -9,8 +9,13 @@ club's strip. Or jump off the summit in a wingsuit and fly the gorge.
 cargo run --release
 ```
 
-The start menu chooses the craft and the settings; `Esc` opens it again in
-flight. `-c sailplane|hang|para|wingsuit` skips it and flies straight away.
+You start in the clubhouse. Left and right look round it, Enter talks to who
+is there, reads the logbook or the challenge board, or goes out to the field to
+choose a craft (1 to 4 fly one at once). The board has eight challenges, each
+with a silver, a gold and a diamond mark; most can be tried on an open flight,
+with no rings and the whole valley to fly in.
+
+The field's menu has the settings too; `Esc` pauses a flight. `-c sailplane|hang|para|wingsuit` skips it and flies straight away.
 Arrows or WASD bank and set the speed, `b` holds the airbrakes, `p` pulls the
 wingsuit's parachute, `v` switches between the chase view and the cockpit,
 `n` changes the characters the picture is drawn in, `m` the map in the
@@ -34,8 +39,8 @@ file) and flies with you the next time, in blue in the view and on the map,
 with the seconds ahead or behind it at every ring. `g` hides it.
 
 The picture is drawn on the graphics card where there is one (Vulkan, Metal or
-Direct3D 12), at full resolution and smoothed when there is time to spare;
-otherwise, or with `--cpu`, on every core of the processor. `--bench` times
+Direct3D 12), at full resolution and smoothed when there is time to spare,
+with deep clouds and standing trees; otherwise, more plainly, or with `--cpu`, on every core of the processor. `--bench` times
 both.
 
 A game pad or joystick flies too: the stick or d-pad banks and sets the

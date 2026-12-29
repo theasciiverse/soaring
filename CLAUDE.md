@@ -240,11 +240,14 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   tone mapping and characters are shared with the processor's pass, which
   stays as the fallback (no card, a software driver, `--cpu`, or an error in
   flight). `Scene::shade` and `march.wgsl` must stay the same picture: the
-  test `the_card_draws_what_the_processor_does` compares five views (0.00%
+  test `the_card_draws_what_the_processor_does` compares seven views (0.00%
   of pixels off), `COMPARE=dir` writes them. The card always tries for full
   resolution, then up to 8 samples a pixel. `--bench` on rover (Iris Xe),
-  octants: 80x24 6 ms with 8 samples (processor 18 ms with 1); 160x48 6 to
-  8 ms (23 at half resolution); 320x90 19 to 22 ms (28 at a quarter).
+  octants, with the rich picture: 80x24 10 ms with 8 samples (processor 13
+  ms with 1, plain); 160x48 11 ms (15 at half resolution); 320x90 28 ms (20
+  at a quarter). The clubhouse at rest: 18, 28 and 51 ms, most of it the
+  room, which the processor draws (`TIMES=1 cargo test --release club_times
+  -- --nocapture` shows where it goes).
 - `air.rs`, 2026-12-29: `CloudMap` files the cumulus for drawing, for both
   renderers; `lift` looks at every thermal (the old lookup lost those rising
   from high ground: clouds with no lift under them, now tested). The course
@@ -314,10 +317,49 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   path and nose angle), `--fly SECS,ROLL,PITCH`, `--cockpit` and `-c CRAFT`
   for screenshots.
 
-Next: the clubhouse and its challenge
-board, more lands, rings and hazards (birds, power lines, rotor), wave
+- **The rich picture** (David, 2026-12-29: yes to the card's picture being
+  better than the processor's): `march.wgsl` with `rich()` on, as the game
+  draws, adds cumulus with depth (a march through the slab above
+  `CLOUD_BASE`, noise from a 64-cubed texture, two looks toward the sun),
+  standing trees within 1.5 km (one to a 9 m plot where `terrain::forest`
+  says, only drawn: nothing hits them), beds and grain in the rock, tufts in
+  the grass, clouds in the lake. With it off the picture is the
+  processor's, and that is what the comparison test compares; `COMPARE=dir`
+  writes the rich ones too. The woods' formula is in both `terrain.rs` and
+  the shader.
+- `mesh.rs` (2026-12-29): things made of triangles, drawn by the processor
+  on both paths against the land's depth: lofts, tubes, blobs, boxes;
+  supersampled on small terminals, smooth-shaded, with a shadow map and
+  darkening where things touch. The sailplane is one (`field::sailplane`);
+  the other craft are still flat triangles.
+- `field.rs`: the airfield beside the strip in the club's own space (x right,
+  z out of the door, y up from the floor): clubhouse, hangar, parked
+  gliders, trailers, trees, a windsock that follows the wind. Their shadows
+  and the craft's own fall on the land (`shade_ground`). Flying into the
+  buildings is a crash (`hits`).
+- **The clubhouse** (David, 2026-12-29: "a more proper graphical scene at
+  the clubhouse, with human characters, and a view"): `club.rs`, where the
+  game starts and flights end up. One room, its tall front open on a deck and
+  the real valley, facing the highest peaks (the lake cannot be seen from the
+  ground). Eight places to turn to, left to right: the board, Hazel (chief
+  instructor), the kea, Kit (wingsuits), the field (the flight menu), the
+  logbook, Ines (sailplanes), Arlo (tows, mends, hang gliders). What people
+  say first depends on how the player is doing (`lines`). `people.rs` builds
+  them each frame from a pose (hands and feet reached for by the joints,
+  heads turn, eyes blink, mouths talk). `club_best`: the members' scores to
+  beat, set against the test autopilot's.
+- **The challenge board** (`board.rs`): eight challenges, each with a
+  silver, a gold and a diamond mark; the badge is the lowest mark held in
+  all eight. The marks are the club's own, sized to this valley, not the
+  FAI's. Any flight counts; most start an open flight (no rings, no score,
+  no ghost). Kept as `board.<key>` in `progress.txt`. Easy, normal and hard
+  with less and less shown is not built.
+- Pictures: `--shot FILE --club hazel` (or any place, or `wide`);
+  `FIELD=dir cargo test --release field_pictures`.
+
+Next: more lands, rings and hazards (birds, power lines, rotor), wave
 lift, a better cockpit. The sound's levels and the vario's thresholds want
-David's ear.
+David's ear; the board's marks and the club's bests want David's flying.
 
 ## Not to be confused with
 

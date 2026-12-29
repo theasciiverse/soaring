@@ -42,7 +42,9 @@ mod card {
 
     /// Bytes a pixel comes back in: colour and depth, as floats.
     const PIXEL: u64 = 16;
-    const VIEW: u64 = 96;
+    const VIEW: u64 = 112;
+    /// The noise cube's side.
+    const CUBE: usize = 64;
     const CLOUDS: usize = 512;
     const BINS: usize = 16384;
 
@@ -56,6 +58,11 @@ mod card {
         tops: wgpu::Buffer,
         clouds: wgpu::Buffer,
         bins: wgpu::Buffer,
+        volume: wgpu::TextureView,
+        cover: wgpu::TextureView,
+        around: wgpu::Sampler,
+        /// Draw what the processor has no time for as well.
+        pub rich: bool,
         target: Option<Target>,
         /// Set when the card reports an error nobody was waiting for.
         failed: Arc<AtomicBool>,
@@ -70,6 +77,33 @@ mod card {
 
     fn floats(v: impl IntoIterator<Item = f32>) -> Vec<u8> {
         v.into_iter().flat_map(f32::to_ne_bytes).collect()
+    }
+
+    /// Noise in a cube that repeats, spread to fill 0 to 1: for the clouds
+    /// and the ground's grain.
+    fn cube() -> Vec<u8> {
+        let layer = |x: usize, y: usize, z: usize, cells: i64, seed: u64| {
+            let f = |a: usize| {
+                let g = a as f64 * cells as f64 / CUBE as f64;
+                let k = g - g.floor();
+                (g as i64, k * k * (3.0 - 2.0 * k))
+            };
+            let ((x, fx), (y, fy), (z, fz)) = (f(x), f(y), f(z));
+            let at = |i: i64, j: i64, k: i64| crate::terrain::hash((x + i) % cells + cells * ((y + j) % cells), (z + k) % cells, seed);
+            let row = |j, k| at(0, j, k) + (at(1, j, k) - at(0, j, k)) * fx;
+            let slab = |k| row(0, k) + (row(1, k) - row(0, k)) * fy;
+            slab(0) + (slab(1) - slab(0)) * fz
+        };
+        let mut v = Vec::with_capacity(CUBE * CUBE * CUBE);
+        for z in 0..CUBE {
+            for y in 0..CUBE {
+                for x in 0..CUBE {
+                    let n = 0.55 * layer(x, y, z, 5, 401) + 0.28 * layer(x, y, z, 11, 402) + 0.17 * layer(x, y, z, 23, 403);
+                    v.push((((n - 0.5) * 1.75 + 0.5).clamp(0.0, 1.0) * 255.0) as u8);
+                }
+            }
+        }
+        v
     }
 
     fn vec4(v: Vec3, w: f64) -> [f32; 4] {
@@ -133,6 +167,33 @@ mod card {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
+            let bytes = |label, dimension, size: wgpu::Extent3d, format, channels: u32, data: &[u8]| {
+                let t = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                queue.write_texture(t.as_image_copy(), data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * channels), rows_per_image: Some(size.height) }, size);
+                t.create_view(&Default::default())
+            };
+            let side = CUBE as u32;
+            let volume = bytes("noise", wgpu::TextureDimension::D3, wgpu::Extent3d { width: side, height: side, depth_or_array_layers: side }, wgpu::TextureFormat::R8Unorm, 1, &cube());
+            let cover = bytes("cover", wgpu::TextureDimension::D2, size, wgpu::TextureFormat::Rg8Unorm, 2, &terrain.cover());
+            let around = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("around"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                address_mode_w: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
             let (heights, tops) = terrain.samples();
             queue.write_texture(
                 texture.as_image_copy(),
@@ -160,6 +221,10 @@ mod card {
                 tops,
                 clouds,
                 bins,
+                volume,
+                cover,
+                around,
+                rich: true,
                 target: None,
                 failed,
             })
@@ -184,6 +249,9 @@ mod card {
                     bind(3, self.clouds.as_entire_binding()),
                     bind(4, self.bins.as_entire_binding()),
                     bind(5, picture.as_entire_binding()),
+                    bind(6, wgpu::BindingResource::TextureView(&self.volume)),
+                    bind(7, wgpu::BindingResource::TextureView(&self.cover)),
+                    bind(8, wgpu::BindingResource::Sampler(&self.around)),
                 ],
             });
             Target { pixels, picture, staging, group }
@@ -210,7 +278,7 @@ mod card {
             }
             let mut data = floats(
                 [
-                    vec4(cam.pos, 0.0),
+                    vec4(cam.pos, if self.rich { 1.0 } else { 0.0 }),
                     vec4(cam.fwd, cam.tan_y),
                     vec4(cam.right, cam.aspect),
                     vec4(cam.up, 2.0 * cam.tan_y / h as f64),
@@ -220,6 +288,7 @@ mod card {
                 .flatten(),
             );
             data.extend([w as u32, h as u32, first, count].into_iter().flat_map(u32::to_ne_bytes));
+            data.extend(floats([scene.drift.0 as f32, scene.drift.1 as f32, 0.0, 0.0]));
             self.queue.write_buffer(&self.view, 0, &data);
             self.load_clouds(&scene.clouds);
 

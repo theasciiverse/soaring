@@ -92,13 +92,17 @@ impl Score {
 /// How a flight ended, scored.
 pub struct Outcome {
     pub title: &'static str,
-    pub lines: Vec<(String, i64)>,
+    /// What was done, and the points for it (none in an open flight).
+    pub lines: Vec<(String, Option<i64>)>,
     pub total: i64,
     pub stars: u8,
     /// What each star asks, and whether it was met.
     pub asks: Vec<(String, bool)>,
     pub best: Option<i64>,
     pub new_best: bool,
+    pub open: bool,
+    /// Won on the challenge board: which challenge, which mark.
+    pub medals: Vec<(&'static str, &'static str)>,
 }
 
 pub struct Ending {
@@ -117,15 +121,30 @@ pub struct Ending {
     pub sink: f64,
 }
 
+/// An open flight, with no rings and no score: what it did, and how it
+/// ended. It wins what it wins on the challenge board.
+pub fn open_outcome(up: f64, gain: f64, far: f64, e: &Ending) -> Outcome {
+    let mut lines = vec![(format!("In the air {}", clock(up)), None), (format!("Climbed {gain:.0} m from the lowest point"), None), (format!("Farthest from the start {:.1} km", far / 1000.0), None)];
+    let title = match e.crashed {
+        Some(_) => "CRASHED",
+        None if e.on_strip => "BACK AT THE CLUB",
+        None => "LANDED OUT",
+    };
+    if e.crashed.is_none() && e.on_strip {
+        lines.push((format!("Down {:.0} m from the mark, at {:.1} m/s", e.from_mark, e.sink), None));
+    }
+    Outcome { title, lines, total: 0, stars: 0, asks: Vec::new(), best: None, new_best: false, open: true, medals: Vec::new() }
+}
+
 pub fn outcome(sc: &Score, e: &Ending) -> Outcome {
     let wingsuit = e.craft == Craft::Wingsuit || e.craft == Craft::Canopy;
     let done = e.rings >= e.of;
-    let mut lines = vec![(format!("Rings {} of {}, best streak {}", e.rings - e.missed.min(e.rings), e.of, sc.best_streak), sc.rings.round() as i64)];
+    let mut lines = vec![(format!("Rings {} of {}, best streak {}", e.rings - e.missed.min(e.rings), e.of, sc.best_streak), Some(sc.rings.round() as i64))];
     if e.bonus_of > 0 {
-        lines.push((format!("Bonus rings {} of {}", sc.bonus_got, e.bonus_of), sc.bonus.round() as i64));
+        lines.push((format!("Bonus rings {} of {}", sc.bonus_got, e.bonus_of), Some(sc.bonus.round() as i64)));
     }
     if wingsuit {
-        lines.push(("Proximity".to_string(), sc.proximity.round() as i64));
+        lines.push(("Proximity".to_string(), Some(sc.proximity.round() as i64)));
     }
     let par = par(e.craft);
     let mut landing = 0.0;
@@ -133,21 +152,21 @@ pub fn outcome(sc: &Score, e: &Ending) -> Outcome {
     if e.crashed.is_none() {
         if wingsuit {
             landing = 500.0;
-            lines.push(("Safe landing under the canopy".to_string(), 500));
+            lines.push(("Safe landing under the canopy".to_string(), Some(500)));
         } else if e.on_strip {
             let spot = 1000.0 * (1.0 - e.from_mark / 200.0).max(0.0);
             let soft = 300.0 * (1.0 - e.sink / 2.5).clamp(0.0, 1.0);
             landing = 500.0 + spot + soft;
-            lines.push((format!("Landing on the strip, {:.0} m from the mark", e.from_mark), (500.0 + spot).round() as i64));
-            lines.push((format!("Touchdown at {:.1} m/s", e.sink), soft.round() as i64));
+            lines.push((format!("Landing on the strip, {:.0} m from the mark", e.from_mark), Some((500.0 + spot).round() as i64)));
+            lines.push((format!("Touchdown at {:.1} m/s", e.sink), Some(soft.round() as i64)));
         } else {
             landing = 100.0;
-            lines.push(("Landed out in a paddock".to_string(), 100));
+            lines.push(("Landed out in a paddock".to_string(), Some(100)));
         }
         if done {
             // full at par, nothing at one and a half times par
             time_pts = 1500.0 * ((par * 1.5 - e.time) / (par * 0.5)).clamp(0.0, 1.0);
-            lines.push((format!("Time {} (par {})", clock(e.time), clock(par)), time_pts.round() as i64));
+            lines.push((format!("Time {} (par {})", clock(e.time), clock(par)), Some(time_pts.round() as i64)));
         }
     }
     let total = (sc.total() + landing + time_pts).round() as i64;
@@ -174,12 +193,25 @@ pub fn outcome(sc: &Score, e: &Ending) -> Outcome {
         None if e.on_strip => "BACK AT THE CLUB",
         None => "LANDED OUT",
     };
-    Outcome { title, lines, total, stars, asks, best: None, new_best: false }
+    Outcome { title, lines, total, stars, asks, best: None, new_best: false, open: false, medals: Vec::new() }
 }
 
 pub fn clock(t: f64) -> String {
     let s = t.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// A number with its thousands apart: 14 500.
+pub fn thousands(n: i64) -> String {
+    let s = n.abs().to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
 }
 
 /// The best of each flight, and the settings, in a small text file.
@@ -236,6 +268,10 @@ impl Progress {
         self.num(&format!("{}.best", key(craft)))
     }
 
+    pub fn flights(&self, craft: Craft) -> i64 {
+        self.num(&format!("{}.flights", key(craft))).unwrap_or(0)
+    }
+
     /// File a flight's outcome: the best score and the most stars.
     pub fn record(&mut self, craft: Craft, o: &mut Outcome) {
         let k = key(craft);
@@ -247,8 +283,7 @@ impl Progress {
         if o.stars > self.stars(craft) {
             self.set(&format!("{k}.stars"), o.stars);
         }
-        let n = self.num(&format!("{k}.flights")).unwrap_or(0) + 1;
-        self.set(&format!("{k}.flights"), n);
+        self.set(&format!("{k}.flights"), self.flights(craft) + 1);
         self.save();
     }
 

@@ -2,15 +2,20 @@ mod air;
 mod app;
 mod audio;
 mod blit;
+mod board;
 mod camera;
+mod club;
 mod course;
+mod field;
 mod ghost;
 mod glider;
 mod glyphs;
 mod gpu;
 mod math;
+mod mesh;
 mod octants;
 mod pad;
+mod people;
 mod render;
 mod score;
 mod terrain;
@@ -43,6 +48,8 @@ Gliding over a mountain valley: no engine, only height and the air.
       --bench           time the drawing on both, at three sizes
       --shot FILE       write the start view as a PPM picture and exit
       --cockpit         start in the cockpit view
+      --club PLACE      (with --shot) the clubhouse: wide, board, hazel, kea,
+                        kit, door, logbook, ines or arlo
       --fly SECS,ROLL,PITCH
                         (with --shot) fly that long first, controls -1..1
   -c, --craft NAME      fly straight away, without the menu: sailplane,
@@ -70,6 +77,7 @@ fn main() -> io::Result<()> {
     let mut craft = glider::Craft::Sailplane;
     let mut craft_given = false;
     let mut fly: Vec<f64> = Vec::new();
+    let mut club: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -97,6 +105,7 @@ fn main() -> io::Result<()> {
             "--bench" => bench = true,
             "--shot" => shot = args.next(),
             "--cockpit" => cockpit = true,
+            "--club" => club = args.next(),
             "--mute" => mute = true,
             "--cpu" => cpu = true,
             "-c" | "--craft" => {
@@ -124,10 +133,14 @@ fn main() -> io::Result<()> {
     }
     if let Some(path) = shot {
         let mut app = App::new(blitter, false);
-        app.menu = None;
-        if craft != glider::Craft::Sailplane {
-            app.start(craft);
+        if !cpu {
+            app.renderer.use_gpu(&app.terrain);
         }
+        if let Some(at) = club {
+            app.look_at(&at);
+            return app.screenshot(&path, 640, 360);
+        }
+        app.start(craft);
         if cockpit {
             app.view = app::View::Cockpit;
         }
@@ -171,7 +184,6 @@ fn main() -> io::Result<()> {
         app.renderer.blitter = blitter;
     }
     if craft_given {
-        app.menu = None;
         app.start(craft);
     }
     if cockpit {
@@ -229,14 +241,15 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App, aud
     Ok(())
 }
 
-/// Frame times on the processor and on the graphics card, at three sizes of
-/// terminal: a second of settling in, then two of measuring.
+/// Frame times on the processor and on the graphics card, in flight and in the
+/// clubhouse, at three sizes of terminal: a second of settling in, then a second and a half of
+/// measuring.
 fn run_bench(blitter: Blitter, cpu: bool) -> io::Result<()> {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     let t0 = Instant::now();
     let mut app = App::new(blitter, false);
-    app.menu = None;
+    app.start(glider::Craft::Sailplane);
     println!("terrain and air: {:.0} ms; {}", t0.elapsed().as_secs_f64() * 1000.0, blitter.name());
     for gpu in [false, true] {
         if gpu {
@@ -248,13 +261,19 @@ fn run_bench(blitter: Blitter, cpu: bool) -> io::Result<()> {
             println!("graphics card: {:.0} ms to set up", t.elapsed().as_secs_f64() * 1000.0);
         }
         println!("on {}:", app.renderer.device());
-        for (w, h) in [(80, 24), (160, 48), (320, 90)] {
+        for (w, h, club) in [(80, 24, false), (160, 48, false), (320, 90, false), (80, 24, true), (160, 48, true), (320, 90, true)] {
             let area = Rect::new(0, 0, w, h);
             let mut buf = Buffer::empty(area);
-            app.restart();
+            if club {
+                // (come to rest, as it mostly is)
+                app.enter_club();
+                app.look_at("wide");
+            } else {
+                app.start(glider::Craft::Sailplane);
+            }
             let mut times = Vec::new();
             let t = Instant::now();
-            while t.elapsed().as_secs_f64() < 3.0 {
+            while t.elapsed().as_secs_f64() < 2.5 {
                 app.update(1.0 / 60.0);
                 let f = Instant::now();
                 app.draw(&mut buf, area);
@@ -264,7 +283,7 @@ fn run_bench(blitter: Blitter, cpu: bool) -> io::Result<()> {
             }
             times.sort_by(f64::total_cmp);
             let (spp, div) = app.renderer.detail();
-            println!("  {w}x{h}: {:.1} ms a frame, slowest twentieth {:.1} ms; resolution 1/{div}, {spp} samples", times[times.len() / 2], times[times.len() * 19 / 20]);
+            println!("  {w}x{h}{}: {:.1} ms a frame, slowest twentieth {:.1} ms; resolution 1/{div}, {spp} samples", if club { " clubhouse" } else { "" }, times[times.len() / 2], times[times.len() * 19 / 20]);
         }
     }
     Ok(())
@@ -372,7 +391,13 @@ mod fly_course {
             let p0 = app.glider.pos;
             app.glider.update(dt, &c, &app.air, &app.terrain, app.time);
             app.time += dt;
-            app.course.check(p0, app.glider.pos);
+            let missed = app.course.missed;
+            if app.course.check(p0, app.glider.pos) {
+                app.score.ring(app.course.missed - missed);
+            }
+            if app.glider.craft == Craft::Wingsuit && app.glider.state == State::Flying {
+                app.score.near(app.clearance(), dt);
+            }
             if touchdown.is_none() && app.glider.state != State::Flying {
                 touchdown = Some(app.glider.on_airfield());
                 landed_t = t;
@@ -390,6 +415,11 @@ mod fly_course {
         // the par times must be within a good pilot's reach
         let flown = if craft == Craft::Wingsuit { last_ring_t } else { landed_t };
         println!("{craft:?}: {:.0} s against par {:.0}, {} bonus rings", flown, crate::score::par(craft), app.course.bonus.len());
+        // for judging the club's bests by: they should be a good flight
+        // away, not out of reach
+        let s = &app.score;
+        let (who, best) = crate::club::club_best(craft);
+        println!("{craft:?}: {:.0} points before the landing, {:.0} of them proximity; {who} has {best}", s.total(), s.proximity);
         assert!(flown > 0.0 && flown <= crate::score::par(craft), "{craft:?} took {flown:.0} s, par {}", crate::score::par(craft));
         assert!(!app.course.bonus.is_empty(), "{craft:?} has no bonus rings");
         (app.course.next, app.course.rings.len(), app.course.missed, touchdown, g.state)

@@ -40,6 +40,9 @@ pub struct Spec {
 }
 
 impl Craft {
+    /// The four to choose from.
+    pub const ALL: [Craft; 4] = [Craft::Sailplane, Craft::HangGlider, Craft::Paraglider, Craft::Wingsuit];
+
     pub fn spec(self) -> Spec {
         let deg = std::f64::consts::PI / 180.0;
         match self {
