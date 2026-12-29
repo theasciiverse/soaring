@@ -43,6 +43,17 @@ impl Craft {
     /// The four to choose from.
     pub const ALL: [Craft; 4] = [Craft::Sailplane, Craft::HangGlider, Craft::Paraglider, Craft::Wingsuit];
 
+    /// How far a full stick leans it when steering the easy way, radians.
+    pub fn lean(self) -> f64 {
+        match self {
+            Craft::Sailplane | Craft::HangGlider => 45f64,
+            Craft::Paraglider => 40.0,
+            Craft::Wingsuit => 58.0,
+            Craft::Canopy => 32.0,
+        }
+        .to_radians()
+    }
+
     pub fn spec(self) -> Spec {
         let deg = std::f64::consts::PI / 180.0;
         match self {
@@ -80,7 +91,10 @@ pub struct Controls {
     /// forward toward the top speed, back toward minimum sink, and let go
     /// it flies the trimmed speed again (a game pad's stick).
     pub stick: f64,
-    /// Roll back to level when the roll key is let go.
+    /// The easy way to steer: `roll` is how far to lean, not how fast to
+    /// roll, so a stick held still is a steady turn and one let go flies
+    /// level; and the nose answers a light push lightly. Off, `roll` is a
+    /// rate and the bank stays where it is left.
     pub auto_level: bool,
     /// Airbrakes out: much more sink, for losing height and landing.
     pub brakes: bool,
@@ -239,9 +253,13 @@ impl Glider {
 
         let spec = self.craft.spec();
         // roll: the rate asked for, reached over the craft's roll lag
-        let want = if c.roll != 0.0 {
+        let want = if c.auto_level {
+            // over three roll lags, which hardly overshoots
+            let lean = c.roll.clamp(-1.0, 1.0) * self.craft.lean();
+            ((lean - self.bank) / (3.0 * spec.roll_lag)).clamp(-spec.roll_rate, spec.roll_rate)
+        } else if c.roll != 0.0 {
             c.roll * spec.roll_rate
-        } else if c.auto_level || self.craft != Craft::Sailplane {
+        } else if self.craft != Craft::Sailplane {
             -self.bank * if self.craft == Craft::Sailplane { 1.2 } else { 1.8 }
         } else {
             0.0
@@ -284,7 +302,8 @@ impl Glider {
         }
         // the speed eases toward the speed to fly, and the change itself
         // builds over the pitch lag, so the nose moves smoothly
-        let want = ((fly - self.v) * 1.5).clamp(-spec.accel, spec.accel);
+        let (gain, most) = if c.auto_level && !self.stalled { (0.6, spec.accel * (0.5 + 0.5 * s.abs().max(c.pitch.abs()))) } else { (1.5, spec.accel) };
+        let want = ((fly - self.v) * gain).clamp(-most, most);
         self.acc += (want - self.acc) * (1.0 - (-dt / spec.pitch_lag).exp());
         let dv = self.acc * dt;
         let v0 = self.v;
@@ -355,5 +374,40 @@ impl Glider {
 
     pub fn on_airfield(&self) -> bool {
         terrain::on_strip(self.pos.x, self.pos.z, 30.0)
+    }
+}
+
+#[cfg(test)]
+mod steering {
+    use super::*;
+
+    /// A stick held still is a steady turn, a light touch a gentle one, and
+    /// let go the craft comes level without weaving.
+    #[test]
+    fn the_easy_way_does_not_weave() {
+        let t = Terrain::generate();
+        let air = Air::new(&t, Vec3::new(-0.42, 0.62, 0.66).normalize(), 0.0);
+        for craft in [Craft::Sailplane, Craft::HangGlider, Craft::Paraglider, Craft::Wingsuit] {
+            for x in [0.2, 1.0] {
+                let mut g = Glider::new(craft, Vec3::new(12000.0, 9000.0, 12000.0), 0.0);
+                let mut fly = |x: f64, secs: f64| -> Vec<f64> {
+                    (0..(secs * 120.0) as usize)
+                        .map(|i| {
+                            let c = Controls { roll: x, pitch: 0.0, stick: 0.0, auto_level: true, brakes: false };
+                            g.update(1.0 / 120.0, &c, &air, &t, i as f64 / 120.0);
+                            g.bank
+                        })
+                        .collect()
+                };
+                let turn = fly(x, 12.0);
+                let lean = x * craft.lean();
+                let most = turn.iter().cloned().fold(0.0, f64::max);
+                let end = turn[turn.len() - 1];
+                assert!(most < lean * 1.06 + 0.01, "{craft:?} at {x}: leans to {most:.2} for {lean:.2}");
+                assert!(x > 0.5 || (end - lean).abs() < 0.02, "{craft:?} at {x}: holds {end:.2} for {lean:.2}");
+                let over = fly(0.0, 12.0).into_iter().fold(0.0, f64::min);
+                assert!(over > -0.06 * lean - 0.005, "{craft:?} at {x}: swings {over:.3} past level");
+            }
+        }
     }
 }

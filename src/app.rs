@@ -142,6 +142,8 @@ pub struct App {
     last_ring_at: f64,
     releases: bool,
     held: HashMap<Act, Instant>,
+    /// The keys' roll and pitch, building up while held.
+    keys: (f64, f64),
     msg: String,
     msg_until: Instant,
     course_start: f64,
@@ -197,6 +199,7 @@ impl App {
             last_ring_at: 0.0,
             releases,
             held: HashMap::new(),
+            keys: (0.0, 0.0),
             msg: String::new(),
             msg_until: Instant::now(),
             course_start: 0.0,
@@ -378,7 +381,7 @@ impl App {
             KeyCode::Char('n') => self.next_drawing(),
             KeyCode::Char('l') => {
                 self.toggle_level();
-                let s = if self.auto_level { "Wings level themselves when you let go." } else { "The bank stays where you leave it, as in a real glider." };
+                let s = if self.auto_level { "Easy steering: the stick is how far you lean, let go to fly level." } else { "The bank stays where you leave it, as in a real glider." };
                 self.say(s, 3.0);
             }
             KeyCode::Char('i') => {
@@ -956,9 +959,15 @@ impl App {
         let on = |a: Act| if self.held.contains_key(&a) { 1.0 } else { 0.0 };
         // the stick forward is nose down, as in a real glider, unless swapped
         let stick = if self.invert { self.pad.y } else { -self.pad.y };
+        // a key is all or nothing: let it build, so a tap is a small lean
+        let ease = |now: f64, want: f64| {
+            let rate = if want == 0.0 || want * now < 0.0 { 4.0 } else { 1.8 };
+            now + (want - now).clamp(-rate * dt, rate * dt)
+        };
+        self.keys = (ease(self.keys.0, on(Act::RollRight) - on(Act::RollLeft)), ease(self.keys.1, on(Act::Faster) - on(Act::Slower)));
         let c = Controls {
-            roll: (on(Act::RollRight) - on(Act::RollLeft) + self.pad.x).clamp(-1.0, 1.0),
-            pitch: on(Act::Faster) - on(Act::Slower),
+            roll: (self.keys.0 + self.pad.x).clamp(-1.0, 1.0),
+            pitch: self.keys.1,
             stick,
             auto_level: self.auto_level,
             brakes: on(Act::Brakes) > 0.0 || self.pad.holds(Button::Shoulder),
@@ -1060,7 +1069,7 @@ impl App {
         }
         let g = &self.glider;
         let f = g.forward();
-        let shake = if self.paused { 0.0 } else { g.shake * 0.35 * ((self.time * 23.0).sin() + (self.time * 17.0).cos()) };
+        let shake = if self.paused { 0.0 } else { g.shake * 0.2 * ((self.time * 11.0).sin() + (self.time * 7.3).cos()) };
         match self.view {
             View::Chase => {
                 let mut pos = g.pos + self.cam_offset;
@@ -1637,7 +1646,7 @@ impl App {
             Item::Fly(Craft::Paraglider) => (self.fly_label("Paraglider", Craft::Paraglider), "Off the hill into the wind, along the face, up in a thermal, home."),
             Item::Fly(_) => (self.fly_label("Wingsuit", Craft::Wingsuit), "Jump from the summit down the slot canyon at 200 km/h, then pull."),
             Item::Invert => (format!("Up on the stick   {}", on_off(self.invert, "nose up", "nose down")), "Up (arrow, w or stick) pushes the nose down and speeds up, as a real stick. Or the other way."),
-            Item::Level => (format!("Wings             {}", on_off(self.auto_level, "level by themselves", "stay banked")), "Let go of a turn and the wings level, or they stay where you left them, as in a real glider."),
+            Item::Level => (format!("Steering          {}", on_off(self.auto_level, "easy", "as in a real glider")), "Easy: the stick is how far you lean, let go and it flies level. Or the bank stays where you left it."),
             Item::ViewItem => (format!("View              {}", if self.view == View::Chase { "chase" } else { "cockpit" }), "From behind the craft, or from its seat."),
             Item::MapItem => (format!("Map               {}", if self.map { "on" } else { "off" }), "A small map in the corner: the land, the strip, the next rings and you (m in flight)."),
             Item::SoundItem => (format!("Sound             {}", self.sound_name()), "The vario beeps in rising air, faster and higher the better the climb (x in flight)."),

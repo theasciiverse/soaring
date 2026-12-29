@@ -216,6 +216,15 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   bank never goes past what the speed holds; the stall has hysteresis
   (in below 0.97, out above 1.05 times) and its sink eases in. A test
   flies each craft through pad turns and checks for stalls and jumps.
+  **Easy steering** (David, 2026-12-29: "still a bit too jittery ... hard to
+  get into a flow movement"; wants it slower and more forgiving), on by
+  default (`Controls::auto_level`, `l` or the menu's Steering): the stick is
+  how far to lean (`Craft::lean`, 32 to 58 degrees at full), not how fast to
+  roll, eased over three roll lags, so a stick held still is a steady turn
+  and one let go flies level without weaving (tested); the nose answers a
+  light push lightly; keys build up, so a tap is a small lean; rough air
+  shakes the view less. Off, the stick is a roll rate as before, which is
+  also what the planner and the autopilots fly.
 - `course.rs`: the sailplane's rings laid on a 1:22 glide, the ridge rings
   found by looking ahead for the best lift at height with a clear line,
   the spiral 7.5 m a ring at 95 m round its own thermal. The other crafts'
