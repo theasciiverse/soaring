@@ -15,6 +15,8 @@ pub const fn v3(x: f64, y: f64, z: f64) -> Vec3 {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mat {
     Plain,
+    /// Bare rock, grained and cracked.
+    Rock,
     /// Floorboards, running away from the door.
     Boards,
     /// Lining boards on walls, upright.

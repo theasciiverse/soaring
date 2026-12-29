@@ -12,6 +12,7 @@ mod glider;
 mod glyphs;
 mod gpu;
 mod math;
+mod lines;
 mod mesh;
 mod octants;
 mod pad;
@@ -53,7 +54,7 @@ Gliding over a mountain valley: no engine, only height and the air.
       --fly SECS,ROLL,PITCH
                         (with --shot) fly that long first, controls -1..1
   -c, --craft NAME      fly straight away, without the menu: sailplane,
-                        hang, para or wingsuit (1 to 4)
+                        hang, para, wingsuit, needles or steps (1 to 6)
       --mute            no sound
   -h, --help            this text
   -V, --version         the version
@@ -74,7 +75,7 @@ fn main() -> io::Result<()> {
     let mut cockpit = false;
     let mut mute = false;
     let mut cpu = false;
-    let mut craft = glider::Craft::Sailplane;
+    let mut craft: score::Flight = glider::Craft::Sailplane.into();
     let mut craft_given = false;
     let mut fly: Vec<f64> = Vec::new();
     let mut club: Option<String> = None;
@@ -111,10 +112,12 @@ fn main() -> io::Result<()> {
             "-c" | "--craft" => {
                 craft_given = true;
                 craft = match args.next().as_deref() {
-                    Some("sailplane") | Some("1") => glider::Craft::Sailplane,
-                    Some("hang") | Some("hangglider") | Some("2") => glider::Craft::HangGlider,
-                    Some("para") | Some("paraglider") | Some("3") => glider::Craft::Paraglider,
-                    Some("wingsuit") | Some("4") => glider::Craft::Wingsuit,
+                    Some("sailplane") | Some("1") => glider::Craft::Sailplane.into(),
+                    Some("hang") | Some("hangglider") | Some("2") => glider::Craft::HangGlider.into(),
+                    Some("para") | Some("paraglider") | Some("3") => glider::Craft::Paraglider.into(),
+                    Some("wingsuit") | Some("4") => glider::Craft::Wingsuit.into(),
+                    Some("needles") | Some("5") => lines::Line::Needles.into(),
+                    Some("steps") | Some("6") => lines::Line::Steps.into(),
                     other => {
                         eprintln!("soaring: unknown craft {other:?}\n\n{USAGE}");
                         std::process::exit(2);
@@ -312,8 +315,10 @@ mod tests {
 
 #[cfg(test)]
 mod fly_course {
+    use crate::lines::Line;
+    use crate::score::Flight;
     use crate::air::wrap_delta;
-    use crate::glider::{Controls, Craft, State};
+    use crate::glider::{Controls, Craft, Kind, State, Trick};
     use std::f64::consts::{PI, TAU};
 
     fn wrap_pi(a: f64) -> f64 {
@@ -322,9 +327,19 @@ mod fly_course {
 
     /// Steer for each ring in turn, as a pilot would, and return (rings
     /// flown, rings missed, touched down on the strip, final state).
-    fn fly(craft: Craft) -> (usize, usize, usize, Option<bool>, State) {
+    fn fly(flight: impl Into<Flight>) -> (usize, usize, usize, Option<bool>, State) {
+        fly_as(flight, false)
+    }
+
+    /// The same, or as a player does: the easy steering, a fifth of a second
+    /// late.
+    fn fly_as(flight: impl Into<Flight>, player: bool) -> (usize, usize, usize, Option<bool>, State) {
         let mut app = crate::app::App::new(crate::blit::Blitter::Half, false);
-        app.start(craft);
+        let flight = flight.into();
+        let craft = flight.craft;
+        app.start(flight);
+        let mut turn = 0;
+        let mut late = std::collections::VecDeque::from(vec![0.0; 12]);
         // speeds: circling, cruising, diving to lose height
         let (circle, cruise, fast) = match craft {
             Craft::Sailplane => (22.0, 23.0, 34.0),
@@ -372,7 +387,9 @@ mod fly_course {
                 let slope = (r.c.y - g.pos.y) / dist;
                 let glide = match craft { Craft::Sailplane => 0.045, Craft::HangGlider => 0.09, Craft::Paraglider => 0.11, _ => 0.33 };
                 let ridge = r.leg == 0 && matches!(craft, Craft::HangGlider | Craft::Paraglider);
-                let want_v = if craft == Craft::Wingsuit { 58.0 } else if high { fast } else if ridge { craft.spec().v_trim } else if circling { circle } else if slope < -glide * 1.6 { fast } else if slope > -glide * 0.7 { circle } else { cruise };
+                // (on the trick lines, by whether it is over or under the way there)
+                let high_by = g.pos.y - r.c.y - to_ring / 3.05;
+                let want_v = if !app.course.gates.is_empty() { 58.0 + (high_by * 0.35).clamp(-8.0, 14.0) } else if craft == Craft::Wingsuit { 58.0 } else if high { fast } else if ridge { craft.spec().v_trim } else if circling { circle } else if slope < -glide * 1.6 { fast } else if slope > -glide * 0.7 { circle } else { cruise };
                 (roll, g.pitch_for(want_v), craft == Craft::Sailplane && slope < -0.09 && r.c.y - g.pos.y < -15.0)
             } else {
                 if craft == Craft::Wingsuit {
@@ -388,12 +405,34 @@ mod fly_course {
                 (g.roll_for(want_bank), g.pitch_for(if lowish { circle } else { cruise }), craft == Craft::Sailplane && g.agl(&app.terrain) > 30.0)
             };
             let c = Controls { roll, pitch: if pitch.abs() < 0.05 { 0.0 } else { pitch }, stick: 0.0, auto_level: false, brakes };
+            // (the roll that gives a bank, back to the bank asked for)
+            let c = if player {
+                let s = app.glider.craft.lean();
+                late.push_back((app.glider.bank_of(c.roll) / s).clamp(-1.0, 1.0));
+                Controls { roll: late.pop_front().unwrap(), auto_level: true, ..c }
+            } else {
+                c
+            };
             let p0 = app.glider.pos;
             app.glider.update(dt, &c, &app.air, &app.terrain, app.time);
             app.time += dt;
+            app.after_step();
+            // a trick at each gate that asks, and one more after it
+            let i = app.course.next;
+            let far = app.course.rings.get(i).map_or(1e9, |r| (wrap_delta(app.glider.pos.x, r.c.x).powi(2) + wrap_delta(app.glider.pos.z, r.c.z).powi(2)).sqrt());
+            if let Some(ask) = app.course.gate(i).filter(|_| far < 35.0 && app.glider.trick.is_none()) {
+                turn += 1;
+                app.trick(match (ask, turn % 2) {
+                    (Kind::Roll, 0) => Trick::RollLeft,
+                    (Kind::Roll, _) => Trick::RollRight,
+                    (Kind::Flip, 0) => Trick::Front,
+                    _ => Trick::Back,
+                });
+            }
             let missed = app.course.missed;
             if app.course.check(p0, app.glider.pos) {
                 app.score.ring(app.course.missed - missed);
+                app.at_gate(app.course.next - 1);
             }
             if app.glider.craft == Craft::Wingsuit && app.glider.state == State::Flying {
                 app.score.near(app.clearance(), dt);
@@ -414,14 +453,15 @@ mod fly_course {
         println!("{craft:?} end t={t:.0}: {}/{} rings, {} missed, state {:?}, on strip {:?}, agl {:.0}", app.course.next, app.course.rings.len(), app.course.missed, g.state, touchdown, g.agl(&app.terrain));
         // the par times must be within a good pilot's reach
         let flown = if craft == Craft::Wingsuit { last_ring_t } else { landed_t };
-        println!("{craft:?}: {:.0} s against par {:.0}, {} bonus rings", flown, crate::score::par(craft), app.course.bonus.len());
+        println!("{craft:?}: {:.0} s against par {:.0}, {} bonus rings", flown, crate::score::par(flight), app.course.bonus.len());
         // for judging the club's bests by: they should be a good flight
         // away, not out of reach
         let s = &app.score;
-        let (who, best) = crate::club::club_best(craft);
-        println!("{craft:?}: {:.0} points before the landing, {:.0} of them proximity; {who} has {best}", s.total(), s.proximity);
-        assert!(flown > 0.0 && flown <= crate::score::par(craft), "{craft:?} took {flown:.0} s, par {}", crate::score::par(craft));
-        assert!(!app.course.bonus.is_empty(), "{craft:?} has no bonus rings");
+        let (who, best) = crate::club::club_best(flight);
+        println!("{}: {:.0} points before the landing, {:.0} of them proximity, {:.0} for {} tricks and {} gates of {}; {who} has {best}", flight.name(), s.total(), s.proximity, s.tricks, s.trick_n, s.gates, app.course.gates.iter().flatten().count());
+        assert!(flown > 0.0 && flown <= crate::score::par(flight), "{craft:?} took {flown:.0} s, par {}", crate::score::par(flight));
+        assert!(!app.course.bonus.is_empty() || !app.course.gates.is_empty(), "{craft:?} has no bonus rings");
+        assert!(s.gates * 10 >= app.course.gates.iter().flatten().count() * 8, "trick gates missed");
         (app.course.next, app.course.rings.len(), app.course.missed, touchdown, g.state)
     }
 
@@ -451,6 +491,26 @@ mod fly_course {
     }
 
     #[test]
+    fn needles() {
+        trick_line(Line::Needles);
+    }
+
+    #[test]
+    fn steps() {
+        trick_line(Line::Steps);
+    }
+
+    fn trick_line(line: Line) {
+        for player in [false, true] {
+        let (n, total, missed, _, state) = fly_as(line, player);
+        assert!(total >= 12, "a line of only {total} rings");
+        assert_eq!(n, total, "line not finished");
+        assert!(missed <= 1, "{missed} missed");
+        assert_eq!(state, State::Landed);
+        }
+    }
+
+    #[test]
     fn wingsuit() {
         let (n, total, missed, _, state) = fly(Craft::Wingsuit);
         assert!(total >= 8, "a line of only {total} rings");
@@ -462,13 +522,43 @@ mod fly_course {
 
 #[cfg(test)]
 mod probe {
+    /// `JUMP=dir cargo test --release jump_pictures` draws the trick lines
+    /// from a little before every ring, with a trick under way at each gate.
+    #[test]
+    fn jump_pictures() {
+        use crate::glider::{Kind, Trick};
+        let Ok(dir) = std::env::var("JUMP") else { return };
+        let mut app = crate::app::App::new(crate::blit::Blitter::Half, false);
+        app.renderer.use_gpu(&app.terrain);
+        for l in [crate::lines::Line::Needles, crate::lines::Line::Steps] {
+            app.start(l);
+            app.settle_camera();
+            app.screenshot(&format!("{dir}/{l:?}-start.ppm"), 640, 360).unwrap();
+            for i in 0..app.course.rings.len() {
+                let r = app.course.rings[i];
+                println!("{l:?} {i:2} at {:.0} {:.0} {:.0}, {:.0} m up, {:?}", r.c.x, r.c.y, r.c.z, r.c.y - app.terrain.height(r.c.x, r.c.z), app.course.gate(i));
+                app.course.next = i;
+                app.glider.pos = r.c - r.n * 75.0 + crate::math::Vec3::new(0.0, 22.0, 0.0);
+                app.glider.yaw = r.n.x.atan2(r.n.z);
+                app.glider.pitch = -0.2;
+                (app.glider.trick, app.glider.spin, app.glider.flip) = match app.course.gate(i) {
+                    Some(Kind::Roll) => (Some((Trick::RollRight, 0.4)), 2.2, 0.0),
+                    Some(Kind::Flip) => (Some((Trick::Back, 0.35)), 0.0, 1.8),
+                    None => (None, 0.0, 0.0),
+                };
+                app.settle_camera();
+                app.screenshot(&format!("{dir}/{l:?}-{i:02}.ppm"), 640, 360).unwrap();
+            }
+        }
+    }
+
     /// A hillshade map of the range round the club, for looking at.
     #[test]
     fn map() {
         let Ok(path) = std::env::var("MAP") else { return };
         let app = crate::app::App::new(crate::blit::Blitter::Half, false);
         let t = &app.terrain;
-        let (x0, z0, w, h, m) = (5000.0, 4000.0, 600usize, 700usize, 12.0);
+        let (x0, z0, w, h, m) = (3000.0, 4000.0, 770usize, 1000usize, 12.0);
         let mut out = format!("P6 {w} {h} 255\n").into_bytes();
         for j in 0..h {
             for i in 0..w {

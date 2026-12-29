@@ -11,11 +11,21 @@ cargo run --release
 
 You start in the clubhouse. Left and right look round it, Enter talks to who
 is there, reads the logbook or the challenge board, or goes out to the field to
-choose a craft (1 to 4 fly one at once). The board has eight challenges, each
+choose a craft (1 to 6 fly one at once). The board has eight challenges, each
 with a silver, a gold and a diamond mark; most can be tried on an open flight,
 with no rings and the whole valley to fly in.
 
-The field's menu has the settings too; `Esc` pauses a flight. `-c sailplane|hang|para|wingsuit` skips it and flies straight away.
+The wingsuit has three jumps: the gorge, the Needles (a slalom through rock
+spires and under stone arches) and the Steps (a stair of cliffs). `z` and `c`
+roll, `f` and `e` flip, on a pad the bumpers and the triggers. Violet rings ask
+for a roll and green ones for a flip: do it as you go through for points and a
+push. Mixing the tricks, and doing them close to the rock, scores more.
+
+Steering is easy at first: the stick is how far you lean, and let go you fly
+level. `l` (or Steering in the menu) changes to a real glider's, where the bank
+stays where you leave it.
+
+The field's menu has the settings too; `Esc` pauses a flight. `-c sailplane|hang|para|wingsuit|needles|steps` skips it and flies straight away.
 Arrows or WASD bank and set the speed, `b` holds the airbrakes, `p` pulls the
 wingsuit's parachute, `v` switches between the chase view and the cockpit,
 `n` changes the characters the picture is drawn in, `m` the map in the

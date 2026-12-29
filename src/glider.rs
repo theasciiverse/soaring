@@ -9,7 +9,7 @@ use crate::terrain::{self, Terrain, SIZE, WATER};
 
 pub const G: f64 = 9.81;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Craft {
     Sailplane,
     HangGlider,
@@ -40,9 +40,6 @@ pub struct Spec {
 }
 
 impl Craft {
-    /// The four to choose from.
-    pub const ALL: [Craft; 4] = [Craft::Sailplane, Craft::HangGlider, Craft::Paraglider, Craft::Wingsuit];
-
     /// How far a full stick leans it when steering the easy way, radians.
     pub fn lean(self) -> f64 {
         match self {
@@ -79,6 +76,45 @@ pub enum State {
     Flying,
     Landed,
     Crashed(&'static str),
+}
+
+/// The wingsuit's tricks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trick {
+    RollLeft,
+    RollRight,
+    Front,
+    Back,
+}
+
+/// What a trick gate asks for: either way round will do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Roll,
+    Flip,
+}
+
+impl Trick {
+    pub fn kind(self) -> Kind {
+        match self {
+            Trick::RollLeft | Trick::RollRight => Kind::Roll,
+            Trick::Front | Trick::Back => Kind::Flip,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Trick::RollLeft => "left roll",
+            Trick::RollRight => "right roll",
+            Trick::Front => "front flip",
+            Trick::Back => "back flip",
+        }
+    }
+
+    /// Seconds from start to finish.
+    fn secs(self) -> f64 {
+        if self.kind() == Kind::Roll { 0.9 } else { 1.15 }
+    }
 }
 
 pub struct Controls {
@@ -137,6 +173,17 @@ pub struct Glider {
     pub brakes: bool,
     /// How fast it was coming down when it touched, m/s.
     pub touchdown: f64,
+    /// The trick under way, and how far through it is, 0 to 1.
+    pub trick: Option<(Trick, f64)>,
+    /// One just finished, for the score to take.
+    pub done: Option<Trick>,
+    /// How far round a roll and a flip have turned the body, radians. Only
+    /// the body: the flight goes on beneath it.
+    pub spin: f64,
+    pub flip: f64,
+    /// A push along from a trick, m/s over the ground, dying away: not
+    /// airspeed, which would turn into height.
+    pub push: f64,
 }
 
 impl Glider {
@@ -144,7 +191,7 @@ impl Glider {
         let v = craft.spec().v_trim;
         // a wingsuit exit starts slow and dives for speed
         let (v, target_v) = if craft == Craft::Wingsuit { (32.0, 58.0) } else { (v, v) };
-        let mut g = Glider { craft, pos, yaw, bank: 0.0, v, target_v, roll_vel: 0.0, acc: 0.0, vario: 0.0, gamma: 0.0, pitch: 0.0, stalled: false, stall_depth: 0.0, state: State::Flying, ground_speed: v, distance: 0.0, shake: 0.0, brakes: false, touchdown: 0.0 };
+        let mut g = Glider { craft, pos, yaw, bank: 0.0, v, target_v, roll_vel: 0.0, acc: 0.0, vario: 0.0, gamma: 0.0, pitch: 0.0, stalled: false, stall_depth: 0.0, state: State::Flying, ground_speed: v, distance: 0.0, shake: 0.0, brakes: false, touchdown: 0.0, trick: None, done: None, spin: 0.0, flip: 0.0, push: 0.0 };
         g.pitch = g.alpha();
         g
     }
@@ -193,6 +240,14 @@ impl Glider {
         }
     }
 
+    /// The bank `roll_for` was asked for, from the roll it gave (short of
+    /// its limits).
+    #[cfg(test)]
+    pub fn bank_of(&self, roll: f64) -> f64 {
+        let s = self.craft.spec();
+        self.bank + roll * s.roll_rate * 2.5 * s.roll_lag
+    }
+
     /// The bank to fly for a heading error, for the planner and the
     /// autopilot: `k` per radian of error, damped by the turn already
     /// going, so the roll lag does not set it swinging.
@@ -230,9 +285,54 @@ impl Glider {
             return false;
         }
         self.craft = Craft::Canopy;
+        (self.trick, self.spin, self.flip, self.push) = (None, 0.0, 0.0, 0.0);
         self.target_v = 11.0;
         self.bank = 0.0;
         true
+    }
+
+    /// Begin a trick (the wingsuit only, one at a time).
+    pub fn start_trick(&mut self, k: Trick) -> bool {
+        let ok = self.craft == Craft::Wingsuit && self.state == State::Flying && self.trick.is_none();
+        if ok {
+            self.trick = Some((k, 0.0));
+        }
+        ok
+    }
+
+    /// Carry a trick on. A roll slips to its side; a back flip pops up and
+    /// holds back, a front flip drops and shoots on. Gives the push to the right
+    /// and up, m/s.
+    fn turn_over(&mut self, dt: f64) -> (f64, f64) {
+        let Some((k, p)) = self.trick else { return (0.0, 0.0) };
+        let p = p + dt / k.secs();
+        if p >= 1.0 {
+            (self.trick, self.done, self.spin, self.flip) = (None, Some(k), 0.0, 0.0);
+            return (0.0, 0.0);
+        }
+        self.trick = Some((k, p));
+        let round = std::f64::consts::TAU * p * p * (3.0 - 2.0 * p);
+        let push = (std::f64::consts::PI * p).sin();
+        match k {
+            Trick::RollLeft => {
+                self.spin = -round;
+                (-22.0 * push, 0.0)
+            }
+            Trick::RollRight => {
+                self.spin = round;
+                (22.0 * push, 0.0)
+            }
+            Trick::Front => {
+                self.flip = -round;
+                self.push += 9.0 * dt;
+                (0.0, -12.0 * push)
+            }
+            Trick::Back => {
+                self.flip = round;
+                self.push -= 7.0 * dt;
+                (0.0, 14.0 * push)
+            }
+        }
     }
 
     pub fn update(&mut self, dt: f64, c: &Controls, air: &Air, t: &Terrain, time: f64) {
@@ -330,10 +430,12 @@ impl Glider {
 
         let wind = air.wind_at(time);
         let f = self.forward();
-        let ground = f * self.v + wind;
+        let (aside, up) = self.turn_over(dt);
+        self.push *= (-dt / 1.4).exp();
+        let ground = f * (self.v + self.push) + wind + Vec3::new(f.z, 0.0, -f.x) * aside;
         self.ground_speed = ground.mag();
         self.distance += self.ground_speed * dt;
-        let dy = climb * dt + energy_dh;
+        let dy = (climb + up) * dt + energy_dh;
         let gamma = (dy / dt.max(1e-6)).atan2(self.v);
         self.gamma += (gamma - self.gamma) * (1.0 - (-dt * 2.5).exp());
         self.pitch = self.gamma + self.alpha();

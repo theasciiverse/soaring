@@ -29,6 +29,8 @@ pub enum Sfx {
     /// A ring, by how long the streak is: the chime climbs with it.
     Ring(usize),
     Bonus,
+    /// Cloth and air going round in a trick.
+    Whoosh,
     Missed,
     Canopy,
     Landed,
@@ -166,6 +168,16 @@ fn render(s: Sfx) -> Vec<f32> {
             synth(0.7, |t, _| 0.3 * bell(t, hz, 6.0) + 0.2 * bell(t - 0.07, hz * 1.5, 6.0))
         }
         Sfx::Bonus => synth(1.0, |t, _| [523.3, 659.3, 784.0, 1046.5].iter().enumerate().map(|(i, hz)| 0.22 * bell(t - 0.08 * i as f32, *hz, 5.0)).sum()),
+        Sfx::Whoosh => {
+            let (mut lp, mut slow) = (0.0, 0.0);
+            synth(0.6, |t, n| {
+                // noise through a band that rises and falls with it
+                let up = (t / 0.6 * std::f32::consts::PI).sin().max(0.0);
+                lp += (n - lp) * (0.04 + 0.22 * up);
+                slow += (lp - slow) * 0.03;
+                (lp - slow) * up * up * 1.1
+            })
+        }
         Sfx::Missed => synth(0.45, |t, _| 0.25 * bell(t, 233.1, 9.0) + 0.25 * bell(t - 0.14, 185.0, 9.0)),
         Sfx::Canopy => {
             // cloth rushing out, then the crack as it fills
@@ -432,7 +444,7 @@ mod tests {
 
     #[test]
     fn effects_sound_and_stay_in_range() {
-        for s in [Sfx::Ring(1), Sfx::Ring(40), Sfx::Bonus, Sfx::Missed, Sfx::Canopy, Sfx::Landed, Sfx::Crashed, Sfx::Splash, Sfx::Click] {
+        for s in [Sfx::Ring(1), Sfx::Ring(40), Sfx::Bonus, Sfx::Whoosh, Sfx::Missed, Sfx::Canopy, Sfx::Landed, Sfx::Crashed, Sfx::Splash, Sfx::Click] {
             let v = render(s);
             let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             assert!(peak > 0.03 && peak <= 1.0, "{s:?} peak {peak}");

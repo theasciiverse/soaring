@@ -7,7 +7,48 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::glider::Craft;
+use crate::glider::{Craft, Kind, Trick};
+use crate::lines::Line;
+
+/// One of the flights with rings, a score and a best: a craft's own, or for
+/// the wingsuit one of its lines.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Flight {
+    pub craft: Craft,
+    pub line: Line,
+}
+
+impl From<Craft> for Flight {
+    fn from(craft: Craft) -> Flight {
+        Flight { craft, line: Line::Gorge }
+    }
+}
+
+impl From<Line> for Flight {
+    fn from(line: Line) -> Flight {
+        Flight { craft: Craft::Wingsuit, line }
+    }
+}
+
+impl Flight {
+    pub const ALL: [Flight; 6] = {
+        const fn f(craft: Craft, line: Line) -> Flight {
+            Flight { craft, line }
+        }
+        [f(Craft::Sailplane, Line::Gorge), f(Craft::HangGlider, Line::Gorge), f(Craft::Paraglider, Line::Gorge), f(Craft::Wingsuit, Line::Gorge), f(Craft::Wingsuit, Line::Needles), f(Craft::Wingsuit, Line::Steps)]
+    };
+
+    pub fn name(self) -> &'static str {
+        match (self.craft, self.line) {
+            (Craft::Sailplane, _) => "Sailplane",
+            (Craft::HangGlider, _) => "Hang glider",
+            (Craft::Paraglider, _) => "Paraglider",
+            (_, Line::Gorge) => "Wingsuit: Gorge",
+            (_, Line::Needles) => "Wingsuit: Needles",
+            (_, Line::Steps) => "Wingsuit: Steps",
+        }
+    }
+}
 
 pub const RING: f64 = 100.0;
 pub const BONUS: f64 = 250.0;
@@ -15,21 +56,27 @@ pub const BONUS: f64 = 250.0;
 /// Seconds a pilot who flies it well takes: to the landing for the
 /// gliders, to the last ring for the wingsuit. (The test autopilot has to
 /// beat these.)
-pub fn par(craft: Craft) -> f64 {
-    match craft {
+pub fn par(f: impl Into<Flight>) -> f64 {
+    let f = f.into();
+    match f.craft {
         Craft::Sailplane => 840.0,
         Craft::HangGlider => 800.0,
         Craft::Paraglider => 1100.0,
+        _ if f.line == Line::Needles => 52.0,
+        _ if f.line == Line::Steps => 50.0,
         Craft::Wingsuit | Craft::Canopy => 56.0,
     }
 }
 
 /// The key a flight's best is filed under.
-pub fn key(craft: Craft) -> &'static str {
-    match craft {
+pub fn key(f: impl Into<Flight>) -> &'static str {
+    let f = f.into();
+    match f.craft {
         Craft::Sailplane => "sailplane",
         Craft::HangGlider => "hang",
         Craft::Paraglider => "para",
+        _ if f.line == Line::Needles => "needles",
+        _ if f.line == Line::Steps => "steps",
         Craft::Wingsuit | Craft::Canopy => "wingsuit",
     }
 }
@@ -42,6 +89,13 @@ pub struct Score {
     pub bonus: f64,
     pub bonus_got: usize,
     pub proximity: f64,
+    /// Points for tricks, how many, and how many trick gates were flown
+    /// with the trick they ask for.
+    pub tricks: f64,
+    pub trick_n: usize,
+    pub gates: usize,
+    /// The last trick, and how many times running it has been done.
+    last: Option<(Trick, i32)>,
     /// A short line to show by the craft: "+120 x1.2".
     pub popup: Option<(String, Instant)>,
 }
@@ -53,7 +107,7 @@ impl Score {
     }
 
     pub fn total(&self) -> f64 {
-        self.rings + self.bonus + self.proximity
+        self.rings + self.bonus + self.proximity + self.tricks
     }
 
     fn pop(&mut self, s: String) {
@@ -78,6 +132,29 @@ impl Score {
         self.bonus += p;
         self.bonus_got += 1;
         self.pop(format!("+{p:.0}  bonus ring!"));
+    }
+
+    /// A trick finished: more near the rock and on a streak, half as much
+    /// each time the same one is done again.
+    pub fn trick(&mut self, k: Trick, clearance: f64) {
+        let again = match self.last {
+            Some((l, n)) if l == k => n + 1,
+            _ => 0,
+        };
+        self.last = Some((k, again));
+        let near = (1.0 - clearance / 60.0).max(0.0);
+        let p = if k.kind() == Kind::Roll { 100.0 } else { 150.0 } * self.mult() * (1.0 + near) * 0.5f64.powi(again);
+        self.tricks += p;
+        self.trick_n += 1;
+        self.pop(format!("+{p:.0}  {}{}", k.name(), if near > 0.0 { ", close to the rock!" } else if again > 0 { " again" } else { "" }));
+    }
+
+    /// A trick gate flown with the trick it asks for.
+    pub fn gate(&mut self) {
+        let p = 300.0 * self.mult();
+        self.tricks += p;
+        self.gates += 1;
+        self.pop(format!("+{p:.0}  trick gate!  faster!"));
     }
 
     /// The wingsuit close to the rock: points by the second, more the
@@ -106,7 +183,9 @@ pub struct Outcome {
 }
 
 pub struct Ending {
-    pub craft: Craft,
+    pub flight: Flight,
+    /// Trick gates on the line.
+    pub gates_of: usize,
     pub rings: usize,
     pub of: usize,
     pub missed: usize,
@@ -137,7 +216,7 @@ pub fn open_outcome(up: f64, gain: f64, far: f64, e: &Ending) -> Outcome {
 }
 
 pub fn outcome(sc: &Score, e: &Ending) -> Outcome {
-    let wingsuit = e.craft == Craft::Wingsuit || e.craft == Craft::Canopy;
+    let wingsuit = e.flight.craft == Craft::Wingsuit;
     let done = e.rings >= e.of;
     let mut lines = vec![(format!("Rings {} of {}, best streak {}", e.rings - e.missed.min(e.rings), e.of, sc.best_streak), Some(sc.rings.round() as i64))];
     if e.bonus_of > 0 {
@@ -146,7 +225,11 @@ pub fn outcome(sc: &Score, e: &Ending) -> Outcome {
     if wingsuit {
         lines.push(("Proximity".to_string(), Some(sc.proximity.round() as i64)));
     }
-    let par = par(e.craft);
+    if sc.trick_n > 0 || e.gates_of > 0 {
+        let gates = if e.gates_of > 0 { format!(", gates {} of {}", sc.gates, e.gates_of) } else { String::new() };
+        lines.push((format!("Tricks {}{gates}", sc.trick_n), Some(sc.tricks.round() as i64)));
+    }
+    let par = par(e.flight);
     let mut landing = 0.0;
     let mut time_pts = 0.0;
     if e.crashed.is_none() {
@@ -171,7 +254,14 @@ pub fn outcome(sc: &Score, e: &Ending) -> Outcome {
     }
     let total = (sc.total() + landing + time_pts).round() as i64;
     let safe = e.crashed.is_none();
-    let asks = if wingsuit {
+    let asks = if e.gates_of > 0 {
+        let half = e.gates_of.div_ceil(2);
+        vec![
+            ("Fly the line and land safely".to_string(), done && safe),
+            (format!("At most two rings missed, {half} trick gates"), done && safe && e.missed <= 2 && sc.gates >= half),
+            (format!("No ring missed, every trick gate, under {}", clock(par)), done && safe && e.missed == 0 && sc.gates >= e.gates_of && e.time <= par),
+        ]
+    } else if wingsuit {
         vec![
             ("Fly the line and land safely".to_string(), done && safe),
             ("At most one ring missed, 300 proximity".to_string(), done && safe && e.missed <= 1 && sc.proximity >= 300.0),
@@ -260,37 +350,37 @@ impl Progress {
         self.vals.insert(k.to_string(), v.to_string());
     }
 
-    pub fn stars(&self, craft: Craft) -> u8 {
-        self.num(&format!("{}.stars", key(craft))).unwrap_or(0).clamp(0, 3) as u8
+    pub fn stars(&self, f: impl Into<Flight>) -> u8 {
+        self.num(&format!("{}.stars", key(f))).unwrap_or(0).clamp(0, 3) as u8
     }
 
-    pub fn best(&self, craft: Craft) -> Option<i64> {
-        self.num(&format!("{}.best", key(craft)))
+    pub fn best(&self, f: impl Into<Flight>) -> Option<i64> {
+        self.num(&format!("{}.best", key(f)))
     }
 
-    pub fn flights(&self, craft: Craft) -> i64 {
-        self.num(&format!("{}.flights", key(craft))).unwrap_or(0)
+    pub fn flights(&self, f: impl Into<Flight>) -> i64 {
+        self.num(&format!("{}.flights", key(f))).unwrap_or(0)
     }
 
     /// File a flight's outcome: the best score and the most stars.
-    pub fn record(&mut self, craft: Craft, o: &mut Outcome) {
-        let k = key(craft);
-        o.best = self.best(craft);
+    pub fn record(&mut self, f: Flight, o: &mut Outcome) {
+        let k = key(f);
+        o.best = self.best(f);
         o.new_best = o.best.is_none_or(|b| o.total > b);
         if o.new_best {
             self.set(&format!("{k}.best"), o.total);
         }
-        if o.stars > self.stars(craft) {
+        if o.stars > self.stars(f) {
             self.set(&format!("{k}.stars"), o.stars);
         }
-        self.set(&format!("{k}.flights"), self.flights(craft) + 1);
+        self.set(&format!("{k}.flights"), self.flights(f) + 1);
         self.save();
     }
 
     /// Where a flight's ghost is kept; none in the tests, as they have no
     /// file.
-    pub fn ghost_path(&self, craft: Craft) -> Option<PathBuf> {
-        self.path.as_ref().map(|p| p.with_file_name(format!("ghost-{}.txt", key(craft))))
+    pub fn ghost_path(&self, f: Flight) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| p.with_file_name(format!("ghost-{}.txt", key(f))))
     }
 
     pub fn save(&self) {
@@ -324,9 +414,20 @@ mod tests {
     }
 
     #[test]
+    fn the_same_trick_again_is_worth_less() {
+        let mut s = Score::default();
+        s.trick(Trick::Back, 100.0);
+        assert_eq!(s.tricks, 150.0);
+        s.trick(Trick::Back, 100.0);
+        assert_eq!(s.tricks, 225.0);
+        s.trick(Trick::RollLeft, 0.0);
+        assert_eq!(s.tricks, 425.0, "a roll at the rock counts twice");
+    }
+
+    #[test]
     fn stars_need_the_ones_before() {
         let s = Score::default();
-        let e = Ending { craft: Craft::Sailplane, rings: 45, of: 45, missed: 0, bonus_of: 3, time: 700.0, crashed: None, on_strip: false, from_mark: 0.0, sink: 0.5 };
+        let e = Ending { flight: Craft::Sailplane.into(), gates_of: 0, rings: 45, of: 45, missed: 0, bonus_of: 3, time: 700.0, crashed: None, on_strip: false, from_mark: 0.0, sink: 0.5 };
         assert_eq!(outcome(&s, &e).stars, 1, "off the strip: one star");
         let e = Ending { on_strip: true, from_mark: 30.0, ..e };
         assert_eq!(outcome(&s, &e).stars, 3);

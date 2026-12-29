@@ -5,7 +5,7 @@
 use crate::air::wrap_delta;
 use crate::glider::Craft;
 use crate::math::Vec3;
-use crate::score::Progress;
+use crate::score::{Flight, Progress};
 
 pub const MARKS: [&str; 3] = ["silver", "gold", "diamond"];
 
@@ -79,10 +79,10 @@ pub struct Challenge {
 }
 
 pub const ALL: [Challenge; 8] = [
-    Challenge { key: "rings", name: "Round the rings", does: "Win stars on the four ring flights: twelve in all.", marks: [4.0, 8.0, 12.0], unit: "stars", near: false, how: Try::Choose, of: |_, p| Some(Craft::ALL.iter().map(|&c| p.stars(c) as f64).sum()) },
+    Challenge { key: "rings", name: "Round the rings", does: "Win stars on the six ring flights: three on each.", marks: [4.0, 8.0, 12.0], unit: "stars", near: false, how: Try::Choose, of: |_, p| Some(Flight::ALL.iter().map(|&f| p.stars(f) as f64).sum()) },
     Challenge { key: "streak", name: "In a row", does: "Fly rings one after another without a miss.", marks: [10.0, 20.0, 36.0], unit: "rings", near: false, how: Try::Rings(Craft::Sailplane), of: |f, _| Some(f.streak as f64) },
     Challenge { key: "mark", name: "On the mark", does: "Land on the strip, close to the red and white mark.", marks: [150.0, 50.0, 10.0], unit: "m", near: true, how: Try::Open(Craft::Sailplane), of: |f, _| (f.safe && f.on_strip && f.craft != Craft::Wingsuit).then_some(f.from_mark) },
-    Challenge { key: "slot", name: "Close to the rock", does: "Proximity points in one run down the gorge, and a safe landing.", marks: [300.0, 500.0, 800.0], unit: "points", near: false, how: Try::Rings(Craft::Wingsuit), of: |f, _| f.safe.then_some(f.proximity) },
+    Challenge { key: "slot", name: "Close to the rock", does: "Proximity points in one wingsuit jump, and a safe landing.", marks: [300.0, 500.0, 800.0], unit: "points", near: false, how: Try::Rings(Craft::Wingsuit), of: |f, _| f.safe.then_some(f.proximity) },
     Challenge { key: "up", name: "Stay up", does: "Time in the air in one flight, and a safe landing.", marks: [10.0, 20.0, 40.0], unit: "min", near: false, how: Try::Open(Craft::Sailplane), of: |f, _| f.safe.then_some(f.tally.up / 60.0) },
     Challenge { key: "gain", name: "Height gained", does: "Climb this far above your lowest point, and land safely.", marks: [400.0, 900.0, 1500.0], unit: "m", near: false, how: Try::Open(Craft::Sailplane), of: |f, _| f.safe.then_some(f.tally.gain) },
     Challenge { key: "far", name: "Far away", does: "Get this far from where you began, and land safely, anywhere.", marks: [5.0, 12.0, 25.0], unit: "km", near: false, how: Try::Open(Craft::Sailplane), of: |f, _| f.safe.then_some(f.tally.far / 1000.0) },

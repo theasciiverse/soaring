@@ -20,6 +20,11 @@ pub enum Button {
     West,
     /// Shoulder buttons and triggers.
     Shoulder,
+    /// The same, each by itself: the bumpers above, the triggers below.
+    BumperL,
+    BumperR,
+    TriggerL,
+    TriggerR,
     Select,
     Start,
     Up,
@@ -135,6 +140,11 @@ impl Pads {
                     (B::DPadLeft, Button::Left),
                     (B::DPadRight, Button::Right),
                 ] {
+                    if pad.is_pressed(b) {
+                        st.held.push(ours);
+                    }
+                }
+                for (b, ours) in [(B::LeftTrigger, Button::BumperL), (B::RightTrigger, Button::BumperR), (B::LeftTrigger2, Button::TriggerL), (B::RightTrigger2, Button::TriggerR)] {
                     if pad.is_pressed(b) {
                         st.held.push(ours);
                     }

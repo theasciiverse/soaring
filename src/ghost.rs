@@ -40,7 +40,7 @@ impl Ghost {
         if !last && self.samples.last().is_some_and(|s| t < s.t + STEP) {
             return;
         }
-        self.samples.push(Sample { t, pos: g.pos, yaw: g.yaw, bank: g.bank, pitch: g.pitch, canopy: g.craft == Craft::Canopy });
+        self.samples.push(Sample { t, pos: g.pos, yaw: g.yaw, bank: g.bank + g.spin, pitch: g.pitch + g.flip, canopy: g.craft == Craft::Canopy });
     }
 
     /// Ring `n` (counted from 0) flown at `t`; any before it not flown
@@ -66,8 +66,8 @@ impl Ghost {
             (a.pos.z + wrap_delta(a.pos.z, b.pos.z) * k).rem_euclid(SIZE),
         );
         let mut g = Glider::new(if a.canopy { Craft::Canopy } else { craft }, pos, turn(a.yaw, b.yaw));
-        g.bank = a.bank + (b.bank - a.bank) * k;
-        g.pitch = a.pitch + (b.pitch - a.pitch) * k;
+        g.bank = turn(a.bank, b.bank);
+        g.pitch = turn(a.pitch, b.pitch);
         Some(g)
     }
 

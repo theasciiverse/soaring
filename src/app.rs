@@ -18,11 +18,12 @@ use crate::club::{self, Club, Place, Room, PLACES};
 use crate::course::Course;
 use crate::field::{self, Field};
 use crate::ghost::Ghost;
-use crate::glider::{Controls, Craft, Glider, State};
+use crate::glider::{Controls, Craft, Glider, Kind, State, Trick};
+use crate::lines::{self, Line};
 use crate::math::Vec3;
 use crate::pad::{Button, PadState};
 use crate::render::{Inside, Overlay, Renderer, Scene};
-use crate::score::{self, thousands, Ending, Outcome, Progress, Score};
+use crate::score::{self, thousands, Ending, Flight, Outcome, Progress, Score};
 use crate::terrain::Terrain;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -56,7 +57,7 @@ pub enum Sound {
 enum Item {
     Resume,
     Again,
-    Fly(Craft),
+    Fly(Flight),
     Choose,
     Invert,
     Level,
@@ -77,7 +78,7 @@ pub struct Menu {
 impl Menu {
     fn items(&self) -> Vec<Item> {
         let mut v = match self.kind {
-            MenuKind::Title => vec![Item::Fly(Craft::Sailplane), Item::Fly(Craft::HangGlider), Item::Fly(Craft::Paraglider), Item::Fly(Craft::Wingsuit)],
+            MenuKind::Title => Flight::ALL.map(Item::Fly).to_vec(),
             MenuKind::Pause => vec![Item::Resume, Item::Again, Item::Choose],
             MenuKind::Results => return vec![Item::Again, Item::Choose, Item::Quit],
         };
@@ -131,6 +132,14 @@ pub struct App {
     /// An open flight: no rings, the whole valley to fly in.
     pub open: bool,
     tally: Tally,
+    /// Which jump, in the wingsuit.
+    line: Line,
+    /// A trick asked for while another is under way.
+    next_trick: Option<Trick>,
+    /// The last trick finished, and when.
+    tricked: Option<(Trick, f64)>,
+    /// A trick gate just flown with no trick: until when it still counts.
+    owed: Option<(Kind, f64)>,
     pub score: Score,
     /// The bests and the settings; saved only when it has a file (the
     /// game itself, not the tests).
@@ -192,6 +201,10 @@ impl App {
             field: Field::new(sun),
             open: false,
             tally: Tally::default(),
+            line: Line::Gorge,
+            next_trick: None,
+            tricked: None,
+            owed: None,
             score: Score::default(),
             progress: Progress::default(),
             outcome: None,
@@ -219,11 +232,16 @@ impl App {
         }
     }
 
+    /// The flight under way.
+    pub fn flight(&self) -> Flight {
+        Flight { craft: self.chosen(), line: self.line }
+    }
+
     pub fn restart(&mut self) {
         if self.open {
             self.start_open(self.chosen());
         } else {
-            self.start(self.chosen());
+            self.start(self.flight());
         }
     }
 
@@ -253,8 +271,11 @@ impl App {
         self.renderer.reset();
     }
 
-    /// A new flight in this craft.
-    pub fn start(&mut self, craft: Craft) {
+    /// A new flight.
+    pub fn start(&mut self, flight: impl Into<Flight>) {
+        let Flight { craft, line } = flight.into();
+        self.line = line;
+        (self.next_trick, self.tricked, self.owed) = (None, None, None);
         // each craft flies its own day: the wind it would be flown in
         let wind = match craft {
             Craft::Sailplane => 6.7,
@@ -267,6 +288,7 @@ impl App {
             Craft::Sailplane => Course::home_valley(&self.terrain, &mut air),
             Craft::HangGlider => Course::slope(&self.terrain, &mut air, true),
             Craft::Paraglider => Course::slope(&self.terrain, &mut air, false),
+            _ if line != Line::Gorge => lines::course(line, &self.terrain, &air),
             Craft::Wingsuit | Craft::Canopy => Course::wingsuit(&self.terrain, &air),
         };
         self.air = air;
@@ -282,7 +304,7 @@ impl App {
         self.leg = 0;
         self.score = Score::default();
         self.run = Ghost::default();
-        self.ghost = self.progress.ghost_path(craft).and_then(|p| Ghost::load(&p));
+        self.ghost = self.progress.ghost_path(self.flight()).and_then(|p| Ghost::load(&p));
         self.sfx.clear();
         self.outcome = None;
         self.ended = None;
@@ -296,6 +318,8 @@ impl App {
             Craft::Sailplane => "Sailplane: off tow at 850 m over the club. Fly through the gold ring.",
             Craft::HangGlider => "Hang glider: off the hill into the wind, then along the face.",
             Craft::Paraglider => "Paraglider: off the hill into the wind, then along the face.",
+            _ if line == Line::Needles => "The Needles: roll with z c or the bumpers, flip with f e or the triggers.",
+            _ if line == Line::Steps => "The Steps: flip with f e or the triggers, roll with z c or the bumpers.",
             Craft::Wingsuit | Craft::Canopy => "Wingsuit: exit! Dive for speed, follow the rings, pull with p.",
         };
         self.say(s, 6.0);
@@ -307,6 +331,8 @@ impl App {
             Craft::Sailplane => (19.0, 4.5),
             Craft::HangGlider => (14.0, 5.0),
             Craft::Paraglider => (13.0, 2.0),
+            // (further off in a trick, to see it)
+            Craft::Wingsuit if self.glider.trick.is_some() => (10.0, 2.2),
             Craft::Wingsuit => (7.0, 1.6),
             Craft::Canopy => (12.0, 2.0),
         };
@@ -394,6 +420,12 @@ impl App {
             KeyCode::Char('2') => self.start(Craft::HangGlider),
             KeyCode::Char('3') => self.start(Craft::Paraglider),
             KeyCode::Char('4') => self.start(Craft::Wingsuit),
+            KeyCode::Char('5') => self.start(Line::Needles),
+            KeyCode::Char('6') => self.start(Line::Steps),
+            KeyCode::Char('z') | KeyCode::Char('Z') => self.trick(Trick::RollLeft),
+            KeyCode::Char('c') | KeyCode::Char('C') => self.trick(Trick::RollRight),
+            KeyCode::Char('f') | KeyCode::Char('F') => self.trick(Trick::Front),
+            KeyCode::Char('e') | KeyCode::Char('E') => self.trick(Trick::Back),
             KeyCode::Char('p') | KeyCode::Char('P') => self.pull(),
             KeyCode::Char('m') | KeyCode::Char('M') => self.toggle_map(),
             KeyCode::Char('x') | KeyCode::Char('X') => {
@@ -443,7 +475,8 @@ impl App {
         };
         let from_mark = self.course.mark.map_or(0.0, |m| (wrap_delta(m.x, g.pos.x).powi(2) + wrap_delta(m.z, g.pos.z).powi(2)).sqrt());
         let e = Ending {
-            craft: self.chosen(),
+            flight: self.flight(),
+            gates_of: self.course.gates.iter().flatten().count(),
             rings: self.course.next,
             of: self.course.rings.len(),
             missed: self.course.missed,
@@ -461,7 +494,7 @@ impl App {
             score::open_outcome(self.tally.up, self.tally.gain, self.tally.far, &e)
         } else {
             let mut o = score::outcome(&self.score, &e);
-            self.progress.record(self.chosen(), &mut o);
+            self.progress.record(self.flight(), &mut o);
             o
         };
         o.medals = board::enter(&mut self.progress, &flown);
@@ -469,7 +502,7 @@ impl App {
         self.run.record(self.time, &self.glider, true);
         self.run.total = o.total;
         if !self.open && !self.run.rings.is_empty() && self.ghost.as_ref().is_none_or(|b| o.total > b.total) {
-            if let Some(p) = self.progress.ghost_path(self.chosen()) {
+            if let Some(p) = self.progress.ghost_path(self.flight()) {
                 self.run.save(&p);
             }
         }
@@ -523,6 +556,59 @@ impl App {
         };
         self.progress.set("set.sound", s);
         self.progress.save();
+    }
+
+    /// Do a trick, or line it up behind the one under way.
+    pub fn trick(&mut self, k: Trick) {
+        if self.paused {
+            return;
+        }
+        if !self.glider.start_trick(k) {
+            if self.glider.trick.is_some_and(|(_, p)| p > 0.4) {
+                self.next_trick = Some(k);
+            }
+            return;
+        }
+        debug!("trick {k:?}");
+        self.sfx.push(Sfx::Whoosh);
+        if self.owed.is_some_and(|(ask, until)| ask == k.kind() && self.time <= until) {
+            self.gate_done();
+        }
+    }
+
+    /// A trick gate flown as it asks: points, and a push.
+    fn gate_done(&mut self) {
+        self.owed = None;
+        self.score.gate();
+        self.glider.push = 16.0;
+        self.sfx.push(Sfx::Bonus);
+    }
+
+    /// After each step of a flight: tricks finished, and stone flown into.
+    pub fn after_step(&mut self) {
+        if let Some(k) = self.glider.done.take() {
+            self.tricked = Some((k, self.time));
+            let c = self.clearance();
+            self.score.trick(k, c);
+            if let Some(n) = self.next_trick.take() {
+                self.trick(n);
+            }
+        }
+        if self.glider.state == State::Flying && self.course.arches.iter().any(|a| a.hits(self.glider.pos)) {
+            self.glider.state = State::Crashed("Into the arch. It has stood there longer than you.");
+        }
+    }
+
+    /// Ring `i` just flown: if it asks for a trick, is it being done, or was
+    /// it a moment ago?
+    pub fn at_gate(&mut self, i: usize) {
+        let Some(ask) = self.course.gate(i) else { return };
+        let now = self.glider.trick.map(|(k, _)| k).or(self.tricked.filter(|(_, t)| self.time - t < 1.2).map(|(k, _)| k));
+        if now.is_some_and(|k| k.kind() == ask) {
+            self.gate_done();
+        } else {
+            self.owed = Some((ask, self.time + 0.8));
+        }
     }
 
     fn pull(&mut self) {
@@ -667,7 +753,7 @@ impl App {
             KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::F(1) => self.help = true,
             KeyCode::Char('n') => self.next_drawing(),
             KeyCode::Char('x') => self.next_sound(),
-            KeyCode::Char(c @ '1'..='4') => self.start(Craft::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='6') => self.start(Flight::ALL[c as usize - '1' as usize]),
             _ => {}
         }
     }
@@ -772,6 +858,8 @@ impl App {
             KeyCode::Char('2') => self.fly(Craft::HangGlider),
             KeyCode::Char('3') => self.fly(Craft::Paraglider),
             KeyCode::Char('4') => self.fly(Craft::Wingsuit),
+            KeyCode::Char('5') => self.fly(Line::Needles),
+            KeyCode::Char('6') => self.fly(Line::Steps),
             _ => {}
         }
     }
@@ -833,8 +921,8 @@ impl App {
     }
 
     /// Leave the menu for a new flight in this craft.
-    fn fly(&mut self, craft: Craft) {
-        self.start(craft);
+    fn fly(&mut self, flight: impl Into<Flight>) {
+        self.start(flight);
     }
 
     /// The pads, once a frame: menu moves and button presses here, the
@@ -928,6 +1016,10 @@ impl App {
                 Button::Start => self.open_menu(MenuKind::Pause),
                 Button::Select => self.help = true,
                 Button::North => self.toggle_view(),
+                Button::BumperL => self.trick(Trick::RollLeft),
+                Button::BumperR => self.trick(Trick::RollRight),
+                Button::TriggerL => self.trick(Trick::Back),
+                Button::TriggerR => self.trick(Trick::Front),
                 Button::West => self.restart(),
                 Button::South => {
                     if self.glider.state == State::Flying {
@@ -979,6 +1071,7 @@ impl App {
             let p0 = self.glider.pos;
             self.glider.update(h, &c, &self.air, &self.terrain, self.time);
             self.time += h;
+            self.after_step();
             if self.glider.state == State::Flying {
                 self.tally.fly(self.glider.pos, h);
                 if let Some(why) = field::hits(self.glider.pos) {
@@ -1001,6 +1094,7 @@ impl App {
                 self.last_ring_at = self.time;
                 let n = self.course.next;
                 self.run.ring(n - 1, self.time);
+                self.at_gate(n - 1);
                 // ahead of the best run, or behind it
                 if let (true, Some(Some(t))) = (self.show_ghost, self.ghost.as_ref().and_then(|b| b.rings.get(n - 1))) {
                     let d = t - self.time;
@@ -1080,13 +1174,14 @@ impl App {
                 // look past the craft along its nose, so pitch shows
                 let look = g.pos + g.nose() * 22.0 + Vec3::new(0.0, 1.0 + shake, 0.0);
                 let dir = Vec3::new(wrap_delta(pos.x, look.x), look.y - pos.y, wrap_delta(pos.z, look.z));
-                let fov = if g.craft == Craft::Wingsuit { 74.0 } else { 62.0 };
+                // wider the faster, in the wingsuit, to feel it
+                let fov = if g.craft == Craft::Wingsuit { 70.0 + 0.45 * (g.v + 1.5 * g.push - 45.0).clamp(0.0, 40.0) } else { 62.0 };
                 Camera::new(pos, dir, g.bank * 0.55, fov)
             }
             View::Cockpit => {
                 let _ = f;
                 let dir = g.nose() + Vec3::new(0.0, 0.02 * shake, 0.0);
-                Camera::new(g.pos + Vec3::new(0.0, 0.9, 0.0), dir, g.bank, if g.craft == Craft::Wingsuit { 80.0 } else { 70.0 })
+                Camera::new(g.pos + Vec3::new(0.0, 0.9, 0.0), dir, g.bank + g.spin, if g.craft == Craft::Wingsuit { 80.0 } else { 70.0 })
             }
         }
     }
@@ -1233,31 +1328,31 @@ impl App {
             }
             Place::Logbook => {
                 let p = &self.progress;
-                let r = panel(buf, 66, 14, false);
+                let r = panel(buf, 69, 16, false);
                 put(buf, r, 3, 1, "THE LOGBOOK", gold);
-                for (x, s) in [(3, "flight"), (18, "flown"), (26, "stars"), (34, "your best"), (46, "the club's best")] {
+                for (x, s) in [(3, "flight"), (21, "flown"), (29, "stars"), (37, "your best"), (49, "the club's best")] {
                     put(buf, r, x, 3, s, dim);
                 }
-                for (i, (craft, name)) in Craft::ALL.into_iter().zip(["Sailplane", "Hang glider", "Paraglider", "Wingsuit"]).enumerate() {
+                for (i, (craft, name)) in Flight::ALL.into_iter().map(|f| (f, f.name())).enumerate() {
                     let y = 5 + i as u16;
                     let (who, club) = club::club_best(craft);
                     put(buf, r, 3, y, name, st);
-                    put(buf, r, 18, y, &format!("{:>5}", p.flights(craft)), st);
+                    put(buf, r, 21, y, &format!("{:>5}", p.flights(craft)), st);
                     let n = p.stars(craft) as usize;
-                    put(buf, r, 26, y, &("★".repeat(n) + &"☆".repeat(3 - n)), st.fg(Color::Rgb(255, 210, 120)));
+                    put(buf, r, 29, y, &("★".repeat(n) + &"☆".repeat(3 - n)), st.fg(Color::Rgb(255, 210, 120)));
                     let best = p.best(craft);
-                    put(buf, r, 34, y, &format!("{:>9}", best.map_or("-".into(), thousands)), st);
+                    put(buf, r, 37, y, &format!("{:>9}", best.map_or("-".into(), thousands)), st);
                     // the best on the page, theirs or the player's
                     match best {
-                        Some(b) if b > club => put(buf, r, 46, y, &format!("{:>7}  you!", thousands(b)), gold),
-                        _ => put(buf, r, 46, y, &format!("{:>7}  {who}", thousands(club)), st),
+                        Some(b) if b > club => put(buf, r, 49, y, &format!("{:>7}  you!", thousands(b)), gold),
+                        _ => put(buf, r, 49, y, &format!("{:>7}  {who}", thousands(club)), st),
                     }
                 }
                 let quote = match board::badge(p) {
                     None => "\"Go and fly them once.\"  Written inside the cover, long ago.".to_string(),
                     Some(b) => format!("A {b} badge is pinned inside the cover. It is yours."),
                 };
-                put(buf, r, 3, 11, &quote, st.fg(Color::Rgb(255, 225, 140)));
+                put(buf, r, 3, 13, &quote, st.fg(Color::Rgb(255, 225, 140)));
             }
             _ => {
                 let lines = club::lines(at, &self.progress);
@@ -1490,7 +1585,7 @@ impl App {
             buf.set_string(area.x, y, &line, bar);
             let keys = match g.craft {
                 Craft::Sailplane => " ←→ bank  ↑↓ speed  b brakes  v view  Esc menu ",
-                Craft::Wingsuit => " ←→ bank  ↑↓ speed  p parachute  v view  Esc menu ",
+                Craft::Wingsuit => " ←→ bank  ↑↓ speed  z c roll  f e flip  p parachute ",
                 _ => " ←→ bank  ↑↓ speed  v view  Esc menu ",
             };
             let kx = area.right().saturating_sub(keys.chars().count() as u16);
@@ -1505,6 +1600,17 @@ impl App {
             let w = s.chars().count() as u16;
             let x = area.x + area.width.saturating_sub(w) / 2;
             buf.set_string(x, area.y + 2, &s, Style::default().bg(Color::Rgb(10, 20, 30)).fg(Color::Rgb(255, 225, 140)).add_modifier(Modifier::BOLD));
+        }
+        // the trick the next ring asks for, as it comes up
+        if let (Some(ask), Some(r), State::Flying) = (self.course.gate(self.course.next), self.course.rings.get(self.course.next), g.state) {
+            let far = (wrap_delta(g.pos.x, r.c.x).powi(2) + wrap_delta(g.pos.z, r.c.z).powi(2)).sqrt();
+            if far < 170.0 && area.height > 10 {
+                let (s, col) = match ask {
+                    Kind::Roll => (" ROLL! ", Color::Rgb(150, 60, 220)),
+                    Kind::Flip => (" FLIP! ", Color::Rgb(30, 140, 60)),
+                };
+                buf.set_string(area.x + area.width.saturating_sub(7) / 2, area.y + 6, s, Style::default().bg(col).fg(Color::White).add_modifier(Modifier::BOLD));
+            }
         }
         // points as they come, under the message line
         if let Some((s, until)) = &self.score.popup {
@@ -1540,10 +1646,11 @@ impl App {
 
     /// A flight's line in the title menu: its name, the stars won, and
     /// the best score.
-    fn fly_label(&self, name: &str, craft: Craft) -> String {
-        let n = self.progress.stars(craft) as usize;
+    fn fly_label(&self, f: Flight) -> String {
+        let name = f.name();
+        let n = self.progress.stars(f) as usize;
         let stars: String = "★".repeat(n) + &"☆".repeat(3 - n);
-        let best = self.progress.best(craft).map_or(String::new(), |b| format!("  best {b}"));
+        let best = self.progress.best(f).map_or(String::new(), |b| format!("  best {b}"));
         format!("{name:<18}{stars}{best}")
     }
 
@@ -1641,10 +1748,16 @@ impl App {
             Item::Resume => ("Fly on".into(), "Back to the flight."),
             Item::Again => ("Fly again".into(), "This flight again, from the start."),
             Item::Choose => ("The clubhouse".into(), "Back to the club: the board, the logbook, and another flight."),
-            Item::Fly(Craft::Sailplane) => (self.fly_label("Sailplane", Craft::Sailplane), "Off tow over the club: ridge, thermals and the glide home to the strip."),
-            Item::Fly(Craft::HangGlider) => (self.fly_label("Hang glider", Craft::HangGlider), "Off the hill into the wind, along the face, up in a thermal, home."),
-            Item::Fly(Craft::Paraglider) => (self.fly_label("Paraglider", Craft::Paraglider), "Off the hill into the wind, along the face, up in a thermal, home."),
-            Item::Fly(_) => (self.fly_label("Wingsuit", Craft::Wingsuit), "Jump from the summit down the slot canyon at 200 km/h, then pull."),
+            Item::Fly(f) => (
+                self.fly_label(f),
+                match (f.craft, f.line) {
+                    (Craft::Sailplane, _) => "Off tow over the club: ridge, thermals and the glide home to the strip.",
+                    (Craft::HangGlider | Craft::Paraglider, _) => "Off the hill into the wind, along the face, up in a thermal, home.",
+                    (_, Line::Gorge) => "Jump from the summit down the slot canyon at 200 km/h, then pull.",
+                    (_, Line::Needles) => "A slalom through rock spires and under arches, rolling and flipping.",
+                    (_, Line::Steps) => "Down a stair of cliffs, turning over at every edge.",
+                },
+            ),
             Item::Invert => (format!("Up on the stick   {}", on_off(self.invert, "nose up", "nose down")), "Up (arrow, w or stick) pushes the nose down and speeds up, as a real stick. Or the other way."),
             Item::Level => (format!("Steering          {}", on_off(self.auto_level, "easy", "as in a real glider")), "Easy: the stick is how far you lean, let go and it flies level. Or the bank stays where you left it."),
             Item::ViewItem => (format!("View              {}", if self.view == View::Chase { "chase" } else { "cockpit" }), "From behind the craft, or from its seat."),
@@ -1764,13 +1877,14 @@ fn arrow8(rel: f64) -> char {
 }
 
 fn help(buf: &mut Buffer, area: Rect) {
-    // no more than 22 lines of 76, to fit an 80x24 terminal
+    // no more than 23 lines of 76, to fit an 80x24 terminal
     let lines = [
         "SOARING",
         "Keys        Game pad",
         "← → or A D  stick or d-pad       bank and turn",
         "↑ ↓ or W S  stick or d-pad       nose down, faster; nose up, slower",
         "b (hold)    shoulders, triggers  airbrakes (sailplane)",
+        "z c  f e    bumpers; triggers    roll left, right; flip on, back (wingsuit)",
         "p           A, the bottom one    pull the parachute (wingsuit)",
         "v           Y, the top one       chase view or cockpit",
         "r           X, the left one      fly again",
@@ -1779,7 +1893,7 @@ fn help(buf: &mut Buffer, area: Rect) {
         "i   l                            swap up and down; wings level or not",
         "m   n                            the map; how the picture is drawn",
         "x   g                            sound; the ghost of your best run",
-        "1 2 3 4                          fly another craft",
+        "1 to 6                           fly another flight",
         "space                            pause",
         "",
         "Rising air is under the cumulus clouds (circle in it) and where the wind",
@@ -1839,8 +1953,8 @@ mod pad_menu {
         press(&mut app, Some(Button::Up));
         press(&mut app, None);
         assert_eq!(sel(&app), 2, "one tap up");
-        // right on a setting changes it
-        for _ in 0..2 {
+        // right on a setting changes it (the first is after the six flights)
+        for _ in 0..4 {
             press(&mut app, Some(Button::Down));
             press(&mut app, None);
         }

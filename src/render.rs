@@ -18,7 +18,7 @@ use crate::camera::Camera;
 use crate::course::Course;
 use crate::club::Room;
 use crate::field::{self, Field};
-use crate::glider::{Craft, Glider};
+use crate::glider::{Craft, Glider, Kind};
 use crate::gpu::Gpu;
 use crate::math::Vec3;
 use crate::mesh::{self, Canvas, Mat, Mesh, Shadow, Spot};
@@ -492,12 +492,21 @@ fn draw_rings(img: &mut [Rgb], depth: &[f32], pw: usize, ph: usize, cam: &Camera
     // (blue), and once the rings are done the landing mark on the strip
     let mut list: Vec<(crate::course::Ring, Rgb, f64, f64)> = Vec::new();
     for (k, ring) in course.rings.iter().enumerate().skip(course.next).take(7) {
+        let ask = course.gate(k);
+        let dim = if k == course.next { 1.0 } else { 0.45 };
         let col: Rgb = match k - course.next {
+            // the trick gates: violet to roll, green to flip
+            _ if ask == Some(Kind::Roll) => [1.0 * dim, 0.08 * dim, 2.4 * dim],
+            _ if ask == Some(Kind::Flip) => [0.03 * dim, 1.5 * dim, 0.16 * dim],
             0 => [4.0, 2.6, 0.45],
             1 => [1.3, 1.4, 1.6],
             _ => [0.75, 0.8, 0.9],
         };
         list.push((*ring, col, if k == course.next { 1.8 } else { 1.1 }, 9000.0));
+        if ask.is_some() {
+            // and a second ring inside, for telling them by shape
+            list.push((crate::course::Ring { r: ring.r * 0.72, ..*ring }, col, 0.7, 2500.0));
+        }
     }
     for (j, ring) in course.bonus.iter().enumerate() {
         if !course.bonus_got[j] {
@@ -595,6 +604,11 @@ fn overlay(cv: &mut Canvas, scene: &Scene, cam: &Camera, ov: &Overlay) {
         }
     }
     if let Some(course) = ov.course {
+        if !course.stone.t.is_empty() {
+            // the stone arches, measured from the line's start
+            let from = rel(cam, course.start.0) * -1.0;
+            mesh::draw(cv, cam, from, &course.stone, None, &|s| daylight(scene, s, scene.sun, 1.0, s.p - from, cam.pos.y));
+        }
         draw_rings(cv.img, cv.depth, cv.w, cv.h, cam, course);
     }
     if let Some(g) = ov.ghost {
@@ -654,20 +668,27 @@ fn daylight(scene: &Scene, s: &Spot, sun: Vec3, reach: f64, d: Vec3, eye_y: f64)
 
 /// The craft's own axes: its right, its up and its nose.
 fn axes(g: &Glider) -> (Vec3, Vec3, Vec3) {
-    let fwd = Vec3::new(g.yaw.sin() * g.pitch.cos(), g.pitch.sin(), g.yaw.cos() * g.pitch.cos());
-    let r0 = Vec3::new(0.0, 1.0, 0.0).cross(fwd).normalize();
+    let (bank, pitch) = (g.bank + g.spin, g.pitch + g.flip);
+    let fwd = Vec3::new(g.yaw.sin() * pitch.cos(), pitch.sin(), g.yaw.cos() * pitch.cos());
+    let r0 = Vec3::new(g.yaw.cos(), 0.0, -g.yaw.sin());
     let u0 = fwd.cross(r0);
-    let (s, c) = g.bank.sin_cos();
+    let (s, c) = bank.sin_cos();
     (r0 * c - u0 * s, u0 * c + r0 * s, fwd)
+}
+
+/// Is the craft a mesh, rather than a few flat triangles?
+fn solid(c: Craft) -> bool {
+    matches!(c, Craft::Sailplane | Craft::Wingsuit)
 }
 
 /// The craft as it flies now, with its middle at `at`.
 fn craft_mesh(g: &Glider, at: Vec3) -> Mesh {
     let mut m = Mesh::default();
-    if g.craft == Craft::Sailplane {
+    if solid(g.craft) {
         let (r, u, f) = axes(g);
         let turn = |p: Vec3| r * p.x + u * p.y + f * p.z;
-        m.put_by(&field::sailplane([0.7, 0.06, 0.04]), |p| turn(p) + at, turn);
+        let craft = if g.craft == Craft::Sailplane { field::sailplane([0.7, 0.06, 0.04]) } else { crate::people::wingsuit(g.trick) };
+        m.put_by(&craft, |p| turn(p) + at, turn);
     } else {
         for (v, c) in craft_tris(g, at) {
             m.flat(v, rgb(c), Mat::Plain);
@@ -677,7 +698,7 @@ fn craft_mesh(g: &Glider, at: Vec3) -> Mesh {
 }
 
 fn draw_craft(cv: &mut Canvas, scene: &Scene, cam: &Camera, g: &Glider) {
-    if g.craft != Craft::Sailplane {
+    if !solid(g.craft) {
         draw_glider(cv.img, cv.depth, cv.w, cv.h, cam, g, scene.sun);
         return;
     }
@@ -704,11 +725,10 @@ fn craft_tris(g: &Glider, base: Vec3) -> Vec<([Vec3; 3], Vec3)> {
     let at = |x: f64, y: f64, z: f64| base + right * x + up * y + fwd * z;
     let white = Vec3::new(0.82, 0.82, 0.8);
     let red = Vec3::new(0.7, 0.06, 0.04);
-    let suit = Vec3::new(0.95, 0.42, 0.05);
     let dark = Vec3::new(0.08, 0.08, 0.1);
     match g.craft {
-        // (built of rings instead: `field::sailplane`)
-        Craft::Sailplane => Vec::new(),
+        // (meshes instead: `field::sailplane`, `people::wingsuit`)
+        Craft::Sailplane | Craft::Wingsuit => Vec::new(),
         Craft::HangGlider => vec![
             // the delta: nose forward, swept to the tips, a keel down the middle
             ([at(0.0, 1.6, 1.6), at(-5.0, 1.75, -1.2), at(0.0, 1.5, -1.0)], red),
@@ -736,13 +756,6 @@ fn craft_tris(g: &Glider, base: Vec3) -> Vec<([Vec3; 3], Vec3)> {
             v.push(([at(-0.3, 0.0, 0.3), at(0.3, 0.0, 0.3), at(0.0, -0.9, 0.0)], dark));
             v
         }
-        Craft::Wingsuit => vec![
-            // arms to the feet in one wing, the legs' wing behind
-            ([at(0.0, 0.0, 1.0), at(-0.95, 0.0, -0.2), at(0.95, 0.0, -0.2)], suit),
-            ([at(-0.95, 0.0, -0.2), at(0.95, 0.0, -0.2), at(0.0, 0.0, -0.8)], suit),
-            ([at(-0.35, 0.0, -0.4), at(0.35, 0.0, -0.4), at(0.0, 0.0, -1.0)], dark),
-            ([at(-0.12, 0.08, 0.95), at(0.12, 0.08, 0.95), at(0.0, 0.1, 0.65)], dark),
-        ],
     }
 }
 

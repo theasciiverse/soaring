@@ -12,7 +12,8 @@ use crate::math::Vec3;
 use crate::mesh::{v3, Mat, Mesh, Ring, Shadow, Spot};
 use crate::people::{kea, person, Hair, Look, Pose};
 use crate::render::Rgb;
-use crate::score::{thousands, Progress};
+use crate::lines::Line;
+use crate::score::{Flight, thousands, Progress};
 use crate::terrain::{draw_noise, smooth};
 
 /// What there is to turn to, from the left of the room to the right.
@@ -31,11 +32,14 @@ pub enum Place {
 pub const PLACES: [Place; 8] = [Place::Board, Place::Hazel, Place::Kea, Place::Kit, Place::Door, Place::Logbook, Place::Ines, Place::Arlo];
 
 /// The club's best scores, and whose they are.
-pub fn club_best(craft: Craft) -> (&'static str, i64) {
-    match craft {
+pub fn club_best(f: impl Into<Flight>) -> (&'static str, i64) {
+    let f = f.into();
+    match f.craft {
         Craft::Sailplane => ("Ines", 14500),
         Craft::HangGlider => ("Arlo", 10800),
         Craft::Paraglider => ("Hazel", 16200),
+        _ if f.line == Line::Needles => ("Kit", 8500),
+        _ if f.line == Line::Steps => ("Kit", 10800),
         Craft::Wingsuit | Craft::Canopy => ("Kit", 3900),
     }
 }
@@ -115,7 +119,7 @@ const WIDE: (Vec3, Vec3, f64) = (v3(0.10, 1.48, -2.85), v3(0.08, 1.66, 3.0), 53.
 /// What a place says, a page at a time. The first page knows how the
 /// player is getting on.
 pub fn lines(at: Place, p: &Progress) -> Vec<String> {
-    let flights: i64 = Craft::ALL.iter().map(|&c| p.flights(c)).sum();
+    let flights: i64 = Flight::ALL.iter().map(|&f| p.flights(f)).sum();
     let done = board::count(p);
     let rival = |craft: Craft| {
         let (_, club) = club_best(craft);
@@ -146,6 +150,14 @@ pub fn lines(at: Place, p: &Progress) -> Vec<String> {
                 Some((false, b)) => format!("{} down the gorge! Mine's {}. Fly closer to the rock. No, closer than that.", thousands(b), thousands(club_best(Craft::Wingsuit).1)),
                 Some((true, b)) => format!("{}? You beat my line! I'm not sulking, I'm planning.", thousands(b)),
             });
+            v.push(match (p.best(Line::Needles), p.best(Line::Steps)) {
+                (None, None) => "Got bored of flying straight? Two new jumps on the far side of the range: the Needles and the Steps. Bring your stomach.".into(),
+                (Some(_), None) => "You've done the Needles. Now the Steps: six cliffs, one after another, and you turn over at every edge.".into(),
+                (None, Some(_)) => "You've done the Steps. Now the Needles: in and out of the spires, and under the arches if you can stand it.".into(),
+                _ => "The Needles for rhythm, the Steps for nerve. I can't pick either. Ask me again after lunch.".into(),
+            });
+            v.push("Rolls: z and c, or the bumpers. Flips: f and e, or the triggers. Back flips pop you up, front flips throw you down, rolls slip you sideways.".into());
+            v.push("Violet ring, roll. Green ring, flip. Do it going through and you come out faster. And mix them up: nobody claps for the same trick twice.".into());
             v.push("Dive first. A wingsuit is a brick until it's going fast, and then it's a very good brick.".into());
             v.push("Points pour in when the rock is near. Inside sixty metres it starts to count, and it counts more the closer you are.".into());
             v.push("Pull while there's still some sky under you. The canopy needs a flat place to come down, and the gorge hasn't got one.".into());
@@ -571,6 +583,14 @@ pub fn pattern(s: &Spot) -> Rgb {
         1.0 - 0.55 * fine * smooth(w, 0.0, f.min(1.0 - f))
     };
     let k = match s.m {
+        Mat::Rock => {
+            use crate::terrain::vnoise;
+            let n = |f: f64, k: u64| vnoise((p.x + 0.6 * p.y) * f, (p.z - 0.7 * p.y) * f, 1 << 20, k);
+            // beds, grain and a few dark cracks
+            let beds = 0.75 + 0.5 * vnoise(p.y * 0.42 + 2.0 * n(0.08, 51), 0.5, 1 << 20, 52);
+            let crack = smooth(0.0, 0.05, (n(0.16, 53) - 0.5).abs());
+            beds * (0.6 + 0.8 * n(0.55, 54)) * (0.8 + 0.4 * n(1.9, 55)) * (0.45 + 0.55 * crack)
+        }
         Mat::Boards => {
             let x = p.x / 0.135;
             let i = x.floor();

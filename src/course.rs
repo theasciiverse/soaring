@@ -7,8 +7,10 @@
 use std::f64::consts::PI;
 
 use crate::air::{wrap_delta, Air, Thermal};
-use crate::glider::{Controls, Craft, Glider, State};
+use crate::glider::{Controls, Craft, Glider, Kind, State};
+use crate::lines::Arch;
 use crate::math::Vec3;
+use crate::mesh::Mesh;
 use crate::terrain::{self, Terrain, AIRFIELD, AIRFIELD_H, SIZE, STRIP};
 
 pub const RING_R: f64 = 28.0;
@@ -45,6 +47,12 @@ pub struct Course {
     pub bonus_got: Vec<bool>,
     /// The spot to land on, on the strip (the gliders).
     pub mark: Option<Vec3>,
+    /// The trick each ring asks for (the wingsuit's trick lines; empty
+    /// elsewhere).
+    pub gates: Vec<Option<Kind>>,
+    pub arches: Vec<Arch>,
+    /// The arches to draw, measured from the start.
+    pub stone: Mesh,
 }
 
 /// The landing mark: on the strip's centre line, 220 m in from its north
@@ -65,8 +73,13 @@ fn heading_vec(psi: f64) -> Vec3 {
 }
 
 impl Course {
-    fn new(t: &Terrain, start: (Vec3, f64), rings: Vec<Ring>, legs: Vec<&'static str>, wingsuit: bool) -> Course {
-        let mut c = Course { start, rings, next: 0, missed: 0, legs, bonus: Vec::new(), bonus_got: Vec::new(), mark: (!wingsuit).then(|| landing_mark(t)) };
+    /// The trick ring `i` asks for.
+    pub fn gate(&self, i: usize) -> Option<Kind> {
+        self.gates.get(i).copied().flatten()
+    }
+
+    pub fn new(t: &Terrain, start: (Vec3, f64), rings: Vec<Ring>, legs: Vec<&'static str>, wingsuit: bool) -> Course {
+        let mut c = Course { start, rings, next: 0, missed: 0, legs, bonus: Vec::new(), bonus_got: Vec::new(), mark: (!wingsuit).then(|| landing_mark(t)), gates: Vec::new(), arches: Vec::new(), stone: Mesh::default() };
         c.add_bonus(t, wingsuit);
         c
     }

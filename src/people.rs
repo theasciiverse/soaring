@@ -4,6 +4,7 @@
 //!
 //! A person stands at the origin facing +z, their left hand at +x.
 
+use crate::glider::{Kind, Trick};
 use crate::math::Vec3;
 use crate::mesh::{v3, Mat, Mesh, Ring};
 use crate::render::Rgb;
@@ -341,4 +342,47 @@ mod tests {
         let (j, e) = joint(a, v3(0.0, -3.0, 0.0), (0.28, 0.25), v3(1.0, 0.0, 0.0));
         assert!(((j - a).mag() - 0.28).abs() < 1e-6 && ((e - a).mag() - 0.53).abs() < 1e-3, "an arm stretched");
     }
+}
+
+/// Someone flying a wingsuit: head at +z, right hand at +x, belly down.
+/// In a trick the arms and legs draw in, and open again out of it.
+pub fn wingsuit(trick: Option<(Trick, f64)>) -> Mesh {
+    const ORANGE: Rgb = [0.86, 0.26, 0.03];
+    const DARK: Rgb = [0.045, 0.05, 0.075];
+    const STRIPE: Rgb = [0.85, 0.80, 0.70];
+    let tuck = trick.map_or(0.0, |(_, p)| (p * std::f64::consts::PI).sin().powf(0.7));
+    let flip = trick.is_some_and(|(k, _)| k.kind() == Kind::Flip);
+    let open = 1.0 - tuck * if flip { 0.45 } else { 0.6 };
+    // the knees come up in a flip
+    let bend = if flip { tuck } else { 0.0 };
+    let mut m = Mesh::default();
+    let ring = |z: f64, y: f64, w: f64, h: f64| Ring { c: v3(0.0, y, z), u: v3(w, 0.0, 0.0), v: v3(0.0, h, 0.0) };
+    m.loft(&[ring(-0.12, 0.0, 0.10, 0.08), ring(0.0, 0.0, 0.18, 0.125), ring(0.25, 0.01, 0.175, 0.125), ring(0.48, 0.02, 0.215, 0.13), ring(0.60, 0.02, 0.17, 0.11), ring(0.68, 0.03, 0.07, 0.07)], 14, &[DARK, ORANGE, ORANGE, ORANGE], Mat::Plain);
+    // the parachute's pack, and the helmet with its visor
+    m.ball(v3(0.0, 0.15, 0.30), v3(0.15, 0.085, 0.24), DARK, Mat::Plain);
+    m.ball(v3(0.0, 0.06, 0.82), v3(0.125, 0.13, 0.15), STRIPE, Mat::Gloss);
+    m.ball(v3(0.0, 0.02, 0.875), v3(0.10, 0.085, 0.115), DARK, Mat::Gloss);
+    for s in [-1.0, 1.0] {
+        let shoulder = v3(0.19 * s, 0.02, 0.52);
+        let hand = v3(s * (0.24 + 0.72 * open), -0.03, 0.30 - 0.25 * (1.0 - open));
+        let hip = v3(0.10 * s, 0.0, -0.05);
+        let knee = v3(s * (0.13 + 0.10 * open), -0.38 * bend, -0.46 + 0.36 * bend);
+        let foot = v3(s * (0.12 + 0.28 * open), -0.30 * bend, -0.92 + 0.34 * bend);
+        m.tube(&[(shoulder, 0.075), (shoulder + (hand - shoulder) * 0.5, 0.058), (hand, 0.042)], 8, ORANGE, Mat::Plain);
+        m.ball(hand + v3(0.03 * s, 0.0, 0.0), v3(0.06, 0.03, 0.045), DARK, Mat::Plain);
+        m.tube(&[(hip, 0.10), (knee, 0.075), (foot, 0.055)], 8, DARK, Mat::Plain);
+        m.ball(foot + v3(0.0, -0.03, -0.05), v3(0.05, 0.05, 0.11), STRIPE, Mat::Plain);
+        // the wing from arm to knee, a little full of air, with a stripe
+        let edge = v3(s * (0.20 + 0.34 * open), 0.05, -0.22);
+        let side = v3(0.17 * s, 0.0, 0.05);
+        let mid = (hand + edge) * 0.5 + v3(0.0, 0.05, 0.0);
+        m.flat([shoulder, hand, mid], ORANGE, Mat::Plain);
+        m.flat([shoulder, mid, side], ORANGE, Mat::Plain);
+        m.flat([side, mid, edge], STRIPE, Mat::Plain);
+        m.flat([side, edge, knee], DARK, Mat::Plain);
+        // half the wing between the legs
+        m.flat([v3(0.0, 0.0, -0.10), knee, foot], ORANGE, Mat::Plain);
+        m.flat([v3(0.0, 0.0, -0.10), foot, v3(0.0, foot.y + 0.04, foot.z + 0.10)], ORANGE, Mat::Plain);
+    }
+    m
 }

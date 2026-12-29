@@ -228,6 +228,8 @@ fn shape(u: f64, v: f64) -> f64 {
     let mut h = 485.0 + 50.0 * (hills - 0.5) + range * (200.0 + 2900.0 * r * r) + range2 * (100.0 + 1500.0 * r2 * r2) + low * 900.0 * fbm(wu, wv, 5, 6, 41).powi(4);
     // the wingsuit gorge
     h = gorge(u * SIZE, v * SIZE, h);
+    // and its other two jumps
+    h = crate::lines::raise(u * SIZE, v * SIZE, h);
     // the valley floor between the ranges stays broad and flat
     let floor = smooth(0.06, 0.0, pdist(u, 0.53) - 0.05);
     h = h * (1.0 - 0.7 * floor) + (480.0 + 25.0 * (hills - 0.5)) * 0.7 * floor;

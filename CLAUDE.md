@@ -147,7 +147,7 @@ David.
 
 ## Prototype (2026-12-07)
 
-`cargo run --release` (`-c hang`, `para` or `wingsuit`, or keys 1 to 4 in
+`cargo run --release` (`-c hang`, `para`, `wingsuit`, `needles` or `steps`, or keys 1 to 6 in
 flight). One flight per craft in the home valley, each on its own day's
 wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
 
@@ -262,7 +262,7 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   from high ground: clouds with no lift under them, now tested). The course
   autopilots are touchy: a change in the air too small to feel can leave the
   paraglider circling above a ring for good.
-- `app.rs`: the start menu (four flights, then settings: stick
+- `app.rs`: the start menu (six flights, then settings: stick
   direction, auto-level, view, drawing; help, quit) over a camera circling
   the craft, set beside the panel; the pause menu on Esc, q or Start (fly
   on, fly again, another flight, the settings); pad buttons by place (A
@@ -340,7 +340,8 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   on both paths against the land's depth: lofts, tubes, blobs, boxes;
   supersampled on small terminals, smooth-shaded, with a shadow map and
   darkening where things touch. The sailplane is one (`field::sailplane`);
-  the other craft are still flat triangles.
+  so is the suit (`people::wingsuit`); the hang
+  glider, paraglider and canopy are still flat triangles.
 - `field.rs`: the airfield beside the strip in the club's own space (x right,
   z out of the door, y up from the floor): clubhouse, hangar, parked
   gliders, trailers, trees, a windsock that follows the wind. Their shadows
@@ -357,6 +358,28 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   them each frame from a pose (hands and feet reached for by the joints,
   heads turn, eyes blink, mouths talk). `club_best`: the members' scores to
   beat, set against the test autopilot's.
+- **The trick jumps** (David, 2026-12-29: "more acrobatic flying courses for
+  the wingsuit. More action"): `lines.rs`, two more wingsuit lines, each on
+  a mountain of its own west of the main range (`raise`; kept clear of the
+  range's east face, or the gliders' courses change). **The Needles**: a
+  slalom round five spires and under two stone arches. **The Steps**: six
+  cliffs, skimming each edge, under three arches. The rings (30 m) are laid
+  where a suit steered by the curve's own bend gets to (`course`).
+  Tricks (`glider::Trick`): rolls (`z` `c`, bumpers) slip 13 m to the side;
+  a back flip (`e`, left trigger) pops up and holds back, a front flip
+  (`f`, right trigger) drops and shoots on. Only the body turns
+  (`spin`, `flip`): the flight and the chase camera go on beneath it, and
+  one may be lined up behind another. Trick gates (`Course::gates`): violet
+  asks for a roll, green for a flip, either way round, begun up to 1.2 s
+  before (finished) or 0.8 s after the ring; worth 300 times the streak and
+  a push along (`Glider::push`, over the ground: as airspeed it turned into
+  35 m of height and the next ring was missed). Tricks score 100 or 150
+  times the streak, up to double at the rock, half each time the same one
+  is repeated. Flying into an arch is a crash. `score::Flight` is a craft
+  and its line: bests, stars, pars and ghosts are kept for each
+  (`needles`, `steps`). The tests fly both with the autopilot and as a
+  player would: easy steering, 0.2 s late.
+  `JUMP=dir cargo test --release jump_pictures` draws every ring.
 - **The challenge board** (`board.rs`): eight challenges, each with a
   silver, a gold and a diamond mark; the badge is the lowest mark held in
   all eight. The marks are the club's own, sized to this valley, not the
