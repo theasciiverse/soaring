@@ -239,7 +239,7 @@ impl App {
         self.last_ring_at = 0.0;
         self.paused = false;
         self.held.clear();
-        self.renderer = Renderer::new(self.renderer.blitter);
+        self.renderer.reset();
         self.settle_camera();
         info!("start {craft:?}");
         let s = match craft {
@@ -887,7 +887,7 @@ impl App {
 
     pub fn draw(&mut self, buf: &mut Buffer, area: Rect) {
         let cam = self.camera();
-        let scene = Scene { terrain: &self.terrain, air: &self.air, sun: self.sun, time: self.time };
+        let scene = Scene::new(&self.terrain, &self.air, self.sun, self.time);
         let title = self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Title);
         let ghost = if title { None } else { self.ghost_now() };
         let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase || title).then_some(&self.glider), ghost: ghost.as_ref() };
@@ -909,7 +909,7 @@ impl App {
     /// Write the view as a PPM picture, w x h pixels.
     pub fn screenshot(&self, path: &str, w: usize, h: usize) -> std::io::Result<()> {
         let cam = self.camera();
-        let scene = Scene { terrain: &self.terrain, air: &self.air, sun: self.sun, time: self.time };
+        let scene = Scene::new(&self.terrain, &self.air, self.sun, self.time);
         let ghost = self.ghost_now();
         let ov = Overlay { course: Some(&self.course), glider: (self.view == View::Chase).then_some(&self.glider), ghost: ghost.as_ref() };
         let img = self.renderer.picture(&scene, &cam, &ov, w, h);

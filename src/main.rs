@@ -7,6 +7,7 @@ mod course;
 mod ghost;
 mod glider;
 mod glyphs;
+mod gpu;
 mod math;
 mod octants;
 mod pad;
@@ -38,7 +39,8 @@ Gliding over a mountain valley: no engine, only height and the air.
 
   -r, --renderer NAME   ascii, octant, sextant, quadrant, half or braille;
                         the default picks the best blocks the terminal shows
-      --bench           draw 200 frames at 100x30 and print the time
+      --cpu             draw on the processor, not the graphics card
+      --bench           time the drawing on both, at three sizes
       --shot FILE       write the start view as a PPM picture and exit
       --cockpit         start in the cockpit view
       --fly SECS,ROLL,PITCH
@@ -64,6 +66,7 @@ fn main() -> io::Result<()> {
     let mut shot: Option<String> = None;
     let mut cockpit = false;
     let mut mute = false;
+    let mut cpu = false;
     let mut craft = glider::Craft::Sailplane;
     let mut craft_given = false;
     let mut fly: Vec<f64> = Vec::new();
@@ -95,6 +98,7 @@ fn main() -> io::Result<()> {
             "--shot" => shot = args.next(),
             "--cockpit" => cockpit = true,
             "--mute" => mute = true,
+            "--cpu" => cpu = true,
             "-c" | "--craft" => {
                 craft_given = true;
                 craft = match args.next().as_deref() {
@@ -116,7 +120,7 @@ fn main() -> io::Result<()> {
         }
     }
     if bench {
-        return run_bench(blitter);
+        return run_bench(blitter, cpu);
     }
     if let Some(path) = shot {
         let mut app = App::new(blitter, false);
@@ -158,6 +162,9 @@ fn main() -> io::Result<()> {
         f.buffer_mut().set_string(a.x + a.width.saturating_sub(s.len() as u16) / 2, a.y + a.height / 2, s, Style::default().fg(Color::Rgb(200, 220, 240)));
     })?;
     let mut app = App::new(blitter, releases);
+    if !cpu {
+        app.renderer.use_gpu(&app.terrain);
+    }
     app.progress = score::Progress::load();
     app.load_settings();
     if blitter_given {
@@ -222,25 +229,44 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App, aud
     Ok(())
 }
 
-fn run_bench(blitter: Blitter) -> io::Result<()> {
+/// Frame times on the processor and on the graphics card, at three sizes of
+/// terminal: a second of settling in, then two of measuring.
+fn run_bench(blitter: Blitter, cpu: bool) -> io::Result<()> {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     let t0 = Instant::now();
     let mut app = App::new(blitter, false);
     app.menu = None;
-    println!("terrain and air: {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
-    let area = Rect::new(0, 0, 100, 30);
-    let mut buf = Buffer::empty(area);
-    let t1 = Instant::now();
-    let mut worst: f64 = 0.0;
-    for _ in 0..200 {
-        app.update(1.0 / 30.0);
-        let f = Instant::now();
-        app.draw(&mut buf, area);
-        worst = worst.max(f.elapsed().as_secs_f64() * 1000.0);
+    println!("terrain and air: {:.0} ms; {}", t0.elapsed().as_secs_f64() * 1000.0, blitter.name());
+    for gpu in [false, true] {
+        if gpu {
+            let t = Instant::now();
+            if cpu {
+                break;
+            }
+            app.renderer.use_gpu(&app.terrain);
+            println!("graphics card: {:.0} ms to set up", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("on {}:", app.renderer.device());
+        for (w, h) in [(80, 24), (160, 48), (320, 90)] {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            app.restart();
+            let mut times = Vec::new();
+            let t = Instant::now();
+            while t.elapsed().as_secs_f64() < 3.0 {
+                app.update(1.0 / 60.0);
+                let f = Instant::now();
+                app.draw(&mut buf, area);
+                if t.elapsed().as_secs_f64() > 1.0 {
+                    times.push(f.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            let (spp, div) = app.renderer.detail();
+            println!("  {w}x{h}: {:.1} ms a frame, slowest twentieth {:.1} ms; resolution 1/{div}, {spp} samples", times[times.len() / 2], times[times.len() * 19 / 20]);
+        }
     }
-    let avg = t1.elapsed().as_secs_f64() * 1000.0 / 200.0;
-    println!("{} at 100x30: {avg:.1} ms a frame on average, worst {worst:.1} ms", blitter.name());
     Ok(())
 }
 
@@ -252,11 +278,12 @@ mod tests {
         let sun = crate::math::Vec3::new(-0.42, 0.62, 0.66).normalize();
         let air = crate::air::Air::new(&t, sun, 6.7);
         assert!(air.thermals.len() > 200, "thermals {}", air.thermals.len());
+        let clouds = crate::air::CloudMap::new(&air, 0.0);
         let mut hits = 0;
         let mut maxc: f64 = 0.0;
         for th in air.thermals.iter().take(50) {
             let (cx, cz) = air.core_at(th, crate::air::CLOUD_BASE);
-            let c = air.cloud(cx, cz, 0.0);
+            let c = clouds.cover(cx, cz);
             maxc = maxc.max(c);
             if c > 0.0 { hits += 1; }
         }

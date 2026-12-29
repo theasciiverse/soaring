@@ -11,7 +11,7 @@ use crate::terrain::{self, hash, Terrain, SIZE, WATER};
 pub const CLOUD_BASE: f64 = 2900.0;
 /// How fast a thermal's air rises on average, for its lean in the wind.
 const RISE: f64 = 4.5;
-/// Grid the thermals are filed in, for finding the ones near a point.
+/// Grid the clouds are filed in, for finding the ones over a point.
 const G: usize = 32;
 const GS: f64 = SIZE / G as f64;
 
@@ -32,7 +32,6 @@ pub struct Air {
     /// The mean wind, m/s, horizontal.
     pub wind: Vec3,
     pub thermals: Vec<Thermal>,
-    grid: Vec<Vec<usize>>,
 }
 
 /// Distance from a to b the short way round the world.
@@ -75,38 +74,12 @@ impl Air {
                 phase: hash(k, 6, 901) * TAU,
             });
         }
-        let mut air = Air { wind, thermals, grid: vec![Vec::new(); G * G] };
-        air.refile();
-        air
-    }
-
-    pub fn refile(&mut self) {
-        self.grid = vec![Vec::new(); G * G];
-        for (i, th) in self.thermals.iter().enumerate() {
-            let gx = (th.x.rem_euclid(SIZE) / GS) as usize % G;
-            let gz = (th.z.rem_euclid(SIZE) / GS) as usize % G;
-            self.grid[gz * G + gx].push(i);
-        }
+        Air { wind, thermals }
     }
 
     /// Add a thermal (for a course that needs one in a given place).
     pub fn add(&mut self, th: Thermal) {
         self.thermals.push(th);
-        self.refile();
-    }
-
-    /// Thermals that may reach (x, z) at height y: those filed within two
-    /// grid squares of the point the wind has carried their air from.
-    fn near(&self, x: f64, z: f64, y: f64) -> impl Iterator<Item = &Thermal> + '_ {
-        let rise = (y - 500.0).max(0.0) / RISE;
-        let (x, z) = (x - self.wind.x * rise, z - self.wind.z * rise);
-        let gx = (x.rem_euclid(SIZE) / GS) as i64;
-        let gz = (z.rem_euclid(SIZE) / GS) as i64;
-        (-2..=2).flat_map(move |dz| (-2..=2).map(move |dx| (dx, dz))).flat_map(move |(dx, dz)| {
-            let cx = (gx + dx).rem_euclid(G as i64) as usize;
-            let cz = (gz + dz).rem_euclid(G as i64) as usize;
-            self.grid[cz * G + cx].iter().map(move |&i| &self.thermals[i])
-        })
     }
 
     /// The wind now, with its gusts: stronger and weaker, and swinging
@@ -138,10 +111,13 @@ impl Air {
         let mut w = if ground < WATER + 1.0 { -0.55 } else { -0.2 };
         let mut rough: f64 = 0.0;
         if p.y < CLOUD_BASE {
-            for th in self.near(p.x, p.z, p.y) {
+            for th in &self.thermals {
                 let (cx, cz) = self.core_at(th, p.y);
                 let dx = wrap_delta(cx, p.x);
                 let dz = wrap_delta(cz, p.z);
+                if dx.abs().max(dz.abs()) > th.r * 3.0 {
+                    continue;
+                }
                 let d = (dx * dx + dz * dz).sqrt();
                 if d > th.r * 3.0 {
                     continue;
@@ -169,24 +145,88 @@ impl Air {
         }
         (w, rough)
     }
+}
+
+/// The cumulus at one moment, filed by where they are, for drawing.
+pub struct CloudMap {
+    /// Middle (x, z), radius, and how solid.
+    pub list: Vec<[f64; 4]>,
+    /// Where each bin's clouds start in `items`, and the end.
+    pub start: Vec<u32>,
+    pub items: Vec<u32>,
+}
+
+impl CloudMap {
+    pub fn new(air: &Air, time: f64) -> CloudMap {
+        let list: Vec<[f64; 4]> = air
+            .thermals
+            .iter()
+            .map(|th| {
+                let (x, z) = air.core_at(th, CLOUD_BASE);
+                let s = Air::strength(th, time);
+                [x.rem_euclid(SIZE), z.rem_euclid(SIZE), th.r * (2.6 + 0.5 * s), 0.6 + 0.12 * s]
+            })
+            .collect();
+        let mut bins = vec![Vec::new(); G * G];
+        for (i, c) in list.iter().enumerate() {
+            let span = |m: f64| ((m - c[2]) / GS).floor() as i64..=((m + c[2]) / GS).floor() as i64;
+            for bz in span(c[1]) {
+                for bx in span(c[0]) {
+                    bins[bz.rem_euclid(G as i64) as usize * G + bx.rem_euclid(G as i64) as usize].push(i as u32);
+                }
+            }
+        }
+        let mut start = vec![0];
+        let mut items = Vec::new();
+        for b in bins {
+            items.extend(b);
+            start.push(items.len() as u32);
+        }
+        CloudMap { list, start, items }
+    }
 
     /// How much cumulus there is at a point of the cloud base: 0 to 1.
-    pub fn cloud(&self, x: f64, z: f64, time: f64) -> f64 {
+    pub fn cover(&self, x: f64, z: f64) -> f64 {
+        let bin = |a: f64| (a.rem_euclid(SIZE) / GS) as usize % G;
+        let k = bin(z) * G + bin(x);
         let mut c: f64 = 0.0;
-        for th in self.near(x, z, CLOUD_BASE) {
-            let (cx, cz) = self.core_at(th, CLOUD_BASE);
-            let dx = wrap_delta(cx, x);
-            let dz = wrap_delta(cz, z);
-            let r = th.r * (2.6 + 0.5 * Self::strength(th, time));
-            let d2 = (dx * dx + dz * dz) / (r * r);
-            if d2 < 1.0 {
-                c = c.max((1.0 - d2) * (0.6 + 0.12 * Self::strength(th, time)));
-            }
+        for &i in &self.items[self.start[k] as usize..self.start[k + 1] as usize] {
+            let [cx, cz, r, solid] = self.list[i as usize];
+            let (dx, dz) = (wrap_delta(cx, x), wrap_delta(cz, z));
+            c = c.max((1.0 - (dx * dx + dz * dz) / (r * r)) * solid);
         }
         if c <= 0.0 {
             return 0.0;
         }
-        let n = terrain::vnoise(x / 180.0, z / 180.0, 1 << 20, 5) * 0.6 + terrain::vnoise(x / 60.0, z / 60.0, 1 << 20, 6) * 0.4;
+        let n = terrain::draw_noise(x / 180.0, z / 180.0, 5) * 0.6 + terrain::draw_noise(x / 60.0, z / 60.0, 6) * 0.4;
         terrain::smooth(0.25, 0.6, c * (0.55 + 0.9 * n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every cumulus means lift under it, wherever its thermal starts.
+    #[test]
+    fn there_is_lift_under_every_cloud() {
+        let t = Terrain::generate();
+        let sun = Vec3::new(-0.42, 0.62, 0.66).normalize();
+        let air = Air::new(&t, sun, 6.7);
+        let y = 2300.0;
+        let mut dead = Vec::new();
+        for (i, th) in air.thermals.iter().enumerate() {
+            let (x, z) = air.core_at(th, y);
+            let p = Vec3::new(x.rem_euclid(SIZE), y, z.rem_euclid(SIZE));
+            // the same air without this thermal
+            let mut rest = air.thermals.clone();
+            rest.remove(i);
+            let without = Air { wind: air.wind, thermals: rest };
+            let gives = air.lift(&t, p, 0.0).0 - without.lift(&t, p, 0.0).0;
+            if gives < 0.9 * Air::strength(th, 0.0) * terrain::smooth(0.0, 120.0, y - th.ground) {
+                dead.push((th.ground, gives));
+            }
+        }
+        assert!(dead.is_empty(), "{} thermals of {} lift nothing at {y} m (ground, lift): {dead:.1?}", dead.len(), air.thermals.len());
     }
 }

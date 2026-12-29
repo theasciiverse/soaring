@@ -33,6 +33,11 @@ Your best run of each flight is kept (`ghost-*.txt`, beside the progress
 file) and flies with you the next time, in blue in the view and on the map,
 with the seconds ahead or behind it at every ring. `g` hides it.
 
+The picture is drawn on the graphics card where there is one (Vulkan, Metal or
+Direct3D 12), at full resolution and smoothed when there is time to spare;
+otherwise, or with `--cpu`, on every core of the processor. `--bench` times
+both.
+
 A game pad or joystick flies too: the stick or d-pad banks and sets the
 speed, the shoulders and triggers hold the airbrakes, the bottom button pulls
 the parachute (or flies again after a landing), the top one switches the
@@ -40,7 +45,8 @@ view, the left one starts again, Start opens the menu and Select the help.
 Pads go through gilrs, buttons by place from SDL's mapping database;
 `SOARING_ANY_PAD=1` takes pads missing from it. On Linux the build links
 libudev (`libudev1`); the sound needs ALSA
-(`libasound2`); `--no-default-features` builds without pads and sound.
+(`libasound2`); `--no-default-features` builds without pads, sound and
+the graphics card.
 Use `RUST_LOG=soaring=debug` for the session log, as gilrs is chatty.
 
 An Asciiverse title, in development. The ASCII glyph shapes are measured

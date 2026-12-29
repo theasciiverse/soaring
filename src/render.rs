@@ -12,13 +12,14 @@ use std::sync::Mutex;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-use crate::air::{wrap_delta, Air, CLOUD_BASE};
+use crate::air::{wrap_delta, Air, CloudMap, CLOUD_BASE};
 use crate::blit::{self, Blitter};
 use crate::camera::Camera;
 use crate::course::Course;
 use crate::glider::{Craft, Glider};
+use crate::gpu::Gpu;
 use crate::math::Vec3;
-use crate::terrain::{self, smooth, vnoise, Terrain, SIZE, SNOW, WATER};
+use crate::terrain::{self, draw_noise, smooth, Terrain, SIZE, SNOW, WATER};
 
 pub type Rgb = [f32; 3];
 
@@ -26,6 +27,9 @@ pub type Rgb = [f32; 3];
 pub const CELL_ASPECT: f64 = 2.0;
 const MAX_SAMPLES: u32 = 8;
 const TARGET_MS: f64 = 28.0;
+/// The same on the graphics card: a frame at 60 a second, with room for
+/// the terminal.
+const TARGET_GPU_MS: f64 = 12.0;
 const FAR: f64 = 34000.0;
 
 const SUN: Vec3 = Vec3::new(2.05, 1.95, 1.75);
@@ -44,12 +48,16 @@ fn rgb(c: Vec3) -> Rgb {
 
 pub struct Scene<'a> {
     pub terrain: &'a Terrain,
-    pub air: &'a Air,
+    pub clouds: CloudMap,
     pub sun: Vec3,
     pub time: f64,
 }
 
-impl Scene<'_> {
+impl<'a> Scene<'a> {
+    pub fn new(terrain: &'a Terrain, air: &Air, sun: Vec3, time: f64) -> Scene<'a> {
+        Scene { terrain, clouds: CloudMap::new(air, time), sun, time }
+    }
+
     fn sky(&self, d: Vec3) -> Vec3 {
         let k = (1.0 - d.y.max(0.0)).powi(5);
         let mut c = mix(ZENITH, HORIZON, k);
@@ -75,10 +83,9 @@ impl Scene<'_> {
 
     fn material(&self, p: Vec3, n: Vec3) -> Vec3 {
         let (x, z) = (p.x, p.z);
-        let big = 1 << 20;
-        let n1 = vnoise(x / 53.0, z / 53.0, big, 101);
-        let n2 = vnoise(x / 11.0, z / 11.0, big, 102);
-        let n3 = vnoise(x / 430.0, z / 430.0, big, 103);
+        let n1 = draw_noise(x / 53.0, z / 53.0, 101);
+        let n2 = draw_noise(x / 11.0, z / 11.0, 102);
+        let n3 = draw_noise(x / 430.0, z / 430.0, 103);
         let slope = n.y;
         // tussock, gold to brown
         let mut c = mix(Vec3::new(0.34, 0.25, 0.11), Vec3::new(0.52, 0.41, 0.19), n1) * (0.85 + 0.3 * n2);
@@ -102,7 +109,7 @@ impl Scene<'_> {
             if dx < 230.0 {
                 let bed = smooth(230.0, 150.0, dx) * smooth(540.0, 500.0, p.y);
                 c = mix(c, Vec3::new(0.27, 0.27, 0.255) * (0.85 + 0.3 * n2), bed);
-                let wob = vnoise(x / 120.0, z / 380.0, big, 104) * 9.0;
+                let wob = draw_noise(x / 120.0, z / 380.0, 104) * 9.0;
                 let ch = ((dx / 22.0 + wob).sin() * (z / 260.0 + wob * 0.5).cos()).abs();
                 if ch > 0.86 && dx < 170.0 {
                     c = mix(c, Vec3::new(0.06, 0.30, 0.32), bed);
@@ -121,7 +128,7 @@ impl Scene<'_> {
             return 1.0;
         }
         let q = p + self.sun * ((CLOUD_BASE - p.y) / self.sun.y);
-        1.0 - 0.55 * self.air.cloud(q.x, q.z, self.time)
+        1.0 - 0.55 * self.clouds.cover(q.x, q.z)
     }
 
     fn ground(&self, p: Vec3, d: Vec3) -> Vec3 {
@@ -136,10 +143,9 @@ impl Scene<'_> {
 
     fn water(&self, p: Vec3, d: Vec3, pix: f64, depth: u32) -> Vec3 {
         // ripples
-        let big = 1 << 20;
         let e = 0.04 * smooth(0.02, 0.0, pix * 10.0);
-        let nx = (vnoise(p.x / 7.0, p.z / 9.0, big, 201) - 0.5) * e;
-        let nz = (vnoise(p.x / 9.0 + 50.0, p.z / 7.0, big, 202) - 0.5) * e;
+        let nx = (draw_noise(p.x / 7.0, p.z / 9.0, 201) - 0.5) * e;
+        let nz = (draw_noise(p.x / 9.0 + 50.0, p.z / 7.0, 202) - 0.5) * e;
         let n = Vec3::new(nx, 1.0, nz).normalize();
         let r = d - n * (2.0 * d.dot(n));
         let cos = (-d.dot(n)).clamp(0.0, 1.0);
@@ -183,7 +189,7 @@ impl Scene<'_> {
             let tc = (CLOUD_BASE - o.y) / d.y;
             if tc < t && tc < 60000.0 {
                 let q = o + d * tc;
-                let a = self.air.cloud(q.x, q.z, self.time);
+                let a = self.clouds.cover(q.x, q.z);
                 if a > 0.0 {
                     let edge = 1.0 - a;
                     let cc = mix(Vec3::new(0.78, 0.8, 0.86), Vec3::new(1.5, 1.48, 1.42), edge * 0.8 + 0.15);
@@ -219,6 +225,10 @@ pub struct Renderer {
     acc_div: usize,
     pub last_ms: f64,
     threads: usize,
+    /// The graphics card, when it does the marching.
+    gpu: Option<Gpu>,
+    /// Samples a pixel while moving, on the card: more when it has time.
+    spp: u32,
 }
 
 pub struct Overlay<'a> {
@@ -230,7 +240,56 @@ pub struct Overlay<'a> {
 
 impl Renderer {
     pub fn new(blitter: Blitter) -> Self {
-        Renderer { blitter, accum: Vec::new(), depth: Vec::new(), samples: 0, key: None, div: 2, acc_div: 1, last_ms: 0.0, threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) }
+        Renderer { blitter, accum: Vec::new(), depth: Vec::new(), samples: 0, key: None, div: 2, acc_div: 1, last_ms: 0.0, threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4), gpu: None, spp: 1 }
+    }
+
+    /// March on the graphics card from now on, if there is one.
+    pub fn use_gpu(&mut self, terrain: &Terrain) {
+        let t0 = std::time::Instant::now();
+        match Gpu::new(terrain) {
+            Ok(g) => {
+                log::info!("drawing on {}, ready in {:.0} ms", g.name(), t0.elapsed().as_secs_f64() * 1000.0);
+                self.gpu = Some(g);
+                self.div = 1;
+                self.key = None;
+            }
+            Err(e) => log::info!("drawing on the processor: {e}"),
+        }
+    }
+
+    pub fn device(&self) -> &str {
+        self.gpu.as_ref().map_or("the processor", |g| g.name())
+    }
+
+    /// Samples a pixel, and pixels a side to a drawn one, while moving.
+    pub fn detail(&self) -> (u32, usize) {
+        (self.spp, self.div)
+    }
+
+    /// Forget the picture (a new flight), but not the graphics card.
+    pub fn reset(&mut self) {
+        self.key = None;
+        self.samples = 0;
+    }
+
+    /// `count` samples a pixel from the `first`, averaged, with the depth of
+    /// the first: on the card, or on the processor if there is none or it
+    /// fails.
+    fn trace(&mut self, scene: &Scene, cam: &Camera, w: usize, h: usize, first: u32, count: u32) -> (Vec<Rgb>, Vec<f32>) {
+        if let Some(g) = &mut self.gpu {
+            match g.pass(scene, cam, (w, h), first, count) {
+                Ok(r) => return r,
+                Err(e) => {
+                    log::warn!("the graphics card failed, the processor takes over: {e}");
+                    self.gpu = None;
+                    self.spp = 1;
+                    self.div = 2;
+                }
+            }
+        }
+        let k = first as f64;
+        let jitter = ((0.5 + 0.754_877_666_2 * k).fract() - 0.5, (0.5 + 0.569_840_291_0 * k).fract() - 0.5);
+        self.pass(scene, cam, w, h, Some(jitter))
     }
 
     pub fn settling(&self) -> bool {
@@ -256,11 +315,12 @@ impl Renderer {
 
         if moved {
             if !same_size {
-                self.div = 2;
+                self.div = if self.gpu.is_some() { 1 } else { 2 };
+                self.spp = 1;
             }
             let div = self.div;
             let (rw, rh) = (pw.div_ceil(div), ph.div_ceil(div));
-            let (img, depth) = self.pass(scene, &cam, rw, rh, None);
+            let (img, depth) = self.trace(scene, &cam, rw, rh, 0, self.spp);
             self.accum = vec![[0.0; 3]; pw * ph];
             self.depth = vec![f32::INFINITY; pw * ph];
             for y in 0..ph {
@@ -270,19 +330,17 @@ impl Renderer {
                     self.depth[y * pw + x] = depth[s];
                 }
             }
+            // (its samples count as one: a still view builds up its own)
             self.samples = 1;
             self.acc_div = div;
         } else if self.acc_div != 1 {
-            let (img, depth) = self.pass(scene, &cam, pw, ph, None);
+            let (img, depth) = self.trace(scene, &cam, pw, ph, 0, 1);
             self.accum = img;
             self.depth = depth;
             self.samples = 1;
             self.acc_div = 1;
         } else if self.samples < MAX_SAMPLES {
-            let k = self.samples as f64;
-            let jx = (0.5 + 0.754_877_666_2 * k).fract() - 0.5;
-            let jy = (0.5 + 0.569_840_291_0 * k).fract() - 0.5;
-            let (img, _) = self.pass(scene, &cam, pw, ph, Some((jx, jy)));
+            let (img, _) = self.trace(scene, &cam, pw, ph, self.samples, 1);
             for (a, c) in self.accum.iter_mut().zip(img.iter()) {
                 a[0] += c[0];
                 a[1] += c[1];
@@ -303,13 +361,32 @@ impl Renderer {
         if let Some(g) = ov.glider {
             draw_glider(&mut lin, &mut depth, pw, ph, &cam, g, scene.sun);
         }
-        let img: Vec<[u8; 3]> = lin.iter().map(|&c| tonemap(c, 1.0)).collect();
+        let mut img = vec![[0u8; 3]; lin.len()];
+        let part = lin.len().div_ceil(self.threads);
+        std::thread::scope(|s| {
+            for (out, c) in img.chunks_mut(part).zip(lin.chunks(part)) {
+                s.spawn(move || out.iter_mut().zip(c).for_each(|(o, &c)| *o = tonemap(c, 1.0)));
+            }
+        });
         let sky: Option<Vec<bool>> = (self.blitter == Blitter::Ascii).then(|| depth.iter().map(|d| d.is_infinite()).collect());
         blit::blit(&img, pw, ph, self.blitter, sky.as_deref(), buf, area);
 
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         if moved {
-            if ms > TARGET_MS && self.div < 4 {
+            if self.gpu.is_some() {
+                // the whole resolution first, then samples to smooth it
+                if ms > TARGET_GPU_MS && self.spp > 1 {
+                    self.spp /= 2;
+                } else if ms > TARGET_MS && self.div < 4 {
+                    self.div += 1;
+                } else if ms < TARGET_GPU_MS * 0.4 {
+                    if self.div > 1 {
+                        self.div -= 1;
+                    } else if self.spp < 8 {
+                        self.spp *= 2;
+                    }
+                }
+            } else if ms > TARGET_MS && self.div < 4 {
                 self.div += 1;
             } else if ms < TARGET_MS * 0.4 && self.div > 1 {
                 self.div -= 1;
@@ -619,6 +696,61 @@ fn fill_tri(img: &mut [Rgb], depth: &mut [f32], pw: usize, ph: usize, cam: &Came
                 depth[i] = z;
                 img[i] = col;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The card and the processor draw the same picture. (Passes with a note
+    /// where there is no card.)
+    #[test]
+    fn the_card_draws_what_the_processor_does() {
+        let terrain = Terrain::generate();
+        let mut gpu = match Gpu::new(&terrain) {
+            Ok(g) => g,
+            Err(e) => {
+                println!("not compared: {e}");
+                return;
+            }
+        };
+        let sun = Vec3::new(-0.42, 0.62, 0.66).normalize();
+        let air = Air::new(&terrain, sun, 6.7);
+        let scene = Scene::new(&terrain, &air, sun, 40.0);
+        let r = Renderer::new(Blitter::Half);
+        let (lake, club) = ((0.50 * SIZE, 0.35 * SIZE), (terrain::AIRFIELD.0 * SIZE, terrain::AIRFIELD.1 * SIZE));
+        // over the club, low over the lake, up at the range, down the
+        // gorge, and off the edge of the land where it wraps
+        let views = [
+            (Vec3::new(club.0, 1300.0, club.1), Vec3::new(0.1, -0.15, 1.0), 0.0),
+            (Vec3::new(lake.0, 470.0, lake.1), Vec3::new(-0.6, -0.05, 1.0), 0.3),
+            (Vec3::new(9500.0, 1500.0, 9000.0), Vec3::new(-1.0, 0.25, 0.1), -0.6),
+            (Vec3::new(8200.0, 2700.0, 6900.0), Vec3::new(1.0, -0.4, 0.0), 0.0),
+            (Vec3::new(20.0, 2200.0, SIZE - 20.0), Vec3::new(-0.5, -0.2, 0.8), 0.0),
+        ];
+        let (w, h) = (200, 112);
+        for (i, (pos, fwd, roll)) in views.into_iter().enumerate() {
+            let mut cam = Camera::new(pos, fwd, roll, 62.0);
+            cam.aspect = w as f64 / h as f64;
+            let (a, da) = r.pass(&scene, &cam, w, h, None);
+            let (b, db) = gpu.pass(&scene, &cam, (w, h), 0, 1).unwrap();
+            if let Ok(dir) = std::env::var("COMPARE") {
+                for (name, img) in [("cpu", &a), ("gpu", &b)] {
+                    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    out.extend(img.iter().flat_map(|&c| tonemap(c, 1.0)));
+                    std::fs::write(format!("{dir}/view{i}-{name}.ppm"), out).unwrap();
+                }
+            }
+            // single precision moves an edge here and there by a pixel, so
+            // count the pixels that differ rather than ask for none
+            let off = a.iter().zip(&b).filter(|(a, b)| tonemap(**a, 1.0).iter().zip(tonemap(**b, 1.0)).any(|(x, y)| x.abs_diff(y) > 12)).count();
+            let deep = da.iter().zip(&db).filter(|(a, b)| a.is_finite() != b.is_finite() || a.is_finite() && (*a - *b).abs() > 0.02 * a.abs() + 1.0).count();
+            let all = (w * h) as f64;
+            println!("view {i}: {:.2}% of colours off, {:.2}% of depths", off as f64 / all * 100.0, deep as f64 / all * 100.0);
+            assert!((off as f64) < 0.03 * all, "view {i}: {off} colours differ");
+            assert!((deep as f64) < 0.03 * all, "view {i}: {deep} depths differ");
         }
     }
 }

@@ -124,6 +124,28 @@ pub fn vnoise(u: f64, v: f64, period: i64, seed: u64) -> f64 {
     top + (bot - top) * sy
 }
 
+/// Value noise for what is drawn (the ground's colours, the clouds'
+/// edges), 0 to 1: a hash the graphics card can do too, so `march.wgsl`
+/// draws the same.
+pub fn draw_noise(u: f64, v: f64, seed: u32) -> f64 {
+    let hash = |x: i32, y: i32| {
+        let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ seed.wrapping_mul(0xcb1a_b31f);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2c1b_3c6d);
+        h ^= h >> 12;
+        h = h.wrapping_mul(0x297a_2d39);
+        h ^= h >> 15;
+        h as f64 / 4_294_967_296.0
+    };
+    let (x0, y0) = (u.floor(), v.floor());
+    let (fx, fy) = (u - x0, v - y0);
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let (x, y) = (x0 as i32, y0 as i32);
+    let top = hash(x, y) + (hash(x + 1, y) - hash(x, y)) * sx;
+    let bot = hash(x, y + 1) + (hash(x + 1, y + 1) - hash(x, y + 1)) * sx;
+    top + (bot - top) * sy
+}
+
 /// Fractal noise over the tile (u, v in 0..1), 0 to 1.
 fn fbm(u: f64, v: f64, p0: i64, octaves: u32, seed: u64) -> f64 {
     let (mut sum, mut amp, mut norm, mut p) = (0.0, 0.5, 0.0, p0);
@@ -249,6 +271,12 @@ impl Terrain {
         }
         let max_h = h.iter().cloned().fold(f32::MIN, f32::max) as f64;
         Terrain { h, bmax, max_h }
+    }
+
+    /// The heights and the blocks' highest points, for the graphics card.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub fn samples(&self) -> (&[f32], &[f32]) {
+        (&self.h, &self.bmax)
     }
 
     #[inline]

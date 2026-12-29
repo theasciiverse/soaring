@@ -233,6 +233,23 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   and reflection of the mountains, haze by distance and height, cumulus;
   rings and the glider drawn against the depth; Calm's passes; ASCII
   City's six blitters (`blit.rs`, `glyphs.rs`, `octants.rs`, copied).
+- `gpu.rs`, `march.wgsl` (David, 2026-12-29: "we are going to want wgpu"):
+  the same ray march as one compute shader, through wgpu 31 (optional `gpu`
+  feature, on by default; Vulkan, Metal, Direct3D 12; offscreen and read
+  back as in 130R). It returns linear colour and depth, so rings, gliders,
+  tone mapping and characters are shared with the processor's pass, which
+  stays as the fallback (no card, a software driver, `--cpu`, or an error in
+  flight). `Scene::shade` and `march.wgsl` must stay the same picture: the
+  test `the_card_draws_what_the_processor_does` compares five views (0.00%
+  of pixels off), `COMPARE=dir` writes them. The card always tries for full
+  resolution, then up to 8 samples a pixel. `--bench` on rover (Iris Xe),
+  octants: 80x24 6 ms with 8 samples (processor 18 ms with 1); 160x48 6 to
+  8 ms (23 at half resolution); 320x90 19 to 22 ms (28 at a quarter).
+- `air.rs`, 2026-12-29: `CloudMap` files the cumulus for drawing, for both
+  renderers; `lift` looks at every thermal (the old lookup lost those rising
+  from high ground: clouds with no lift under them, now tested). The course
+  autopilots are touchy: a change in the air too small to feel can leave the
+  paraglider circling above a ring for good.
 - `app.rs`: the start menu (four flights, then settings: stick
   direction, auto-level, view, drawing; help, quit) over a camera circling
   the craft, set beside the panel; the pause menu on Esc, q or Start (fly
@@ -288,7 +305,7 @@ wind (6.7 m/s sailplane, 4.5 hang glider, 3.5 paraglider, 2 wingsuit):
   Sleighride's.
 - Tests: `cargo test --release` checks the clouds sit over thermals and
   flies every craft's course with an autopilot: sailplane 45 of 45 rings
-  and the strip in about 13 minutes, hang glider 28 of 28 and the strip,
+  and the strip in about 13 minutes, hang glider 36 of 36 and the strip,
   paraglider 54 of 54 and the strip, wingsuit 13 of 13 (one missed and
   made up) and a canopy landing. `MAP=file.ppm cargo test --release map`
   draws a hillshade map of the range for looking at.
