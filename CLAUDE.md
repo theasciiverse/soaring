@@ -1,9 +1,9 @@
-# Soaring (working name)
+# Soaring
 
 A flight sports game for the Asciiverse catalog: gliding as a sport, in the
 terminal. Our own game, Rust + Ratatui. First playable prototype built
 2026-12-07 (see "Prototype" below). Repo github.com/theasciiverse/soaring
-(private, branch `main`).
+(public, branch `main`).
 
 ## Where it comes from
 
@@ -393,6 +393,15 @@ Next: more lands, rings and hazards (birds, power lines, rotor), wave
 lift, a better cockpit. The sound's levels and the vario's thresholds want
 David's ear; the board's marks and the club's bests want David's flying.
 
+## Release
+
+In the catalog since 2026-12-30 (David: "ready to be launched"). 0.x while
+more lands are planned. A tag `vX.Y.Z`, matching Cargo.toml, builds the six
+archives (`.github/workflows/release.yml`). `asciiverse/` holds the catalog
+entry, its page and the preview; copies go to `hub`. The preview is
+`src/preview.rs`: `CAST=asciiverse/soaring.cast cargo test --release preview`
+flies the game through its pad input and writes the cast.
+
 ## Not to be confused with
 
 - **Glider** and **Glider PRO** (John Calhoun): a paper glider through the
@@ -402,7 +411,6 @@ David's ear; the board's marks and the club's bests want David's flying.
 
 ## Open
 
-- Name: Soaring for now (David, 2026-12-07). Candidate: Tauihi, Māori "to glide in the air, soar" (Te Aka; waka tauihi is a glider); have a te reo speaker confirm before using it. Check Steam and stores before choosing
 - How honest the one flight model is (lift, sink, glide ratio, speed to
   fly) under the arcade feel of the courses
 - Which environments and which events make the first playable version

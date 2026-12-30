@@ -588,9 +588,12 @@ fn overlay(cv: &mut Canvas, scene: &Scene, cam: &Camera, ov: &Overlay) {
         let from = field::place(cam.pos);
         if from.mag() < 7000.0 {
             if from.mag() < 1200.0 {
-                // (nearer than the grass is the room itself)
-                let from_door = if ov.room.is_some() { 5.5 } else { 0.0 };
-                shade_ground(cv, cam, 0.72, (from_door, 1300.0), &|p| f.shadow.sun(field::place(p), Vec3::new(0.0, 0.0, 0.0)));
+                // (from inside, only what lies beyond the deck: the room has its own light)
+                let inside = ov.room.is_some();
+                shade_ground(cv, cam, 0.72, 1300.0, &|p| {
+                    let p = field::place(p);
+                    if inside && p.z < 5.5 { 1.0 } else { f.shadow.sun(p, Vec3::new(0.0, 0.0, 0.0)) }
+                });
             }
             let c = Camera { fwd: field::to_club(cam.fwd), right: field::to_club(cam.right), up: field::to_club(cam.up), ..*cam };
             let light = |s: &Spot| daylight(scene, s, f.sun, f.shadow.sun(s.p, s.n), field::to_world(s.p - from), cam.pos.y);
@@ -621,22 +624,22 @@ fn overlay(cv: &mut Canvas, scene: &Scene, cam: &Camera, ov: &Overlay) {
             let mut sh = Shadow::new(zero, 9.0, scene.sun, 160);
             sh.cast(&craft_mesh(g, zero));
             let far = (rel(cam, g.pos)).mag() + 1200.0;
-            shade_ground(cv, cam, 0.6, (0.0, far), &|p| sh.sun(Vec3::new(wrap_delta(g.pos.x, p.x), p.y - g.pos.y, wrap_delta(g.pos.z, p.z)), zero));
+            shade_ground(cv, cam, 0.6, far, &|p| sh.sun(Vec3::new(wrap_delta(g.pos.x, p.x), p.y - g.pos.y, wrap_delta(g.pos.z, p.z)), zero));
         }
         draw_craft(cv, scene, cam, g);
     }
 }
 
 /// Darken the land where `sun` (of a place in the world) says the light does
-/// not reach, between `near` and `far` metres off.
-fn shade_ground(cv: &mut Canvas, cam: &Camera, k: f64, (near, far): (f64, f64), sun: &(dyn Fn(Vec3) -> f64 + Sync)) {
+/// not reach, up to `far` metres off.
+fn shade_ground(cv: &mut Canvas, cam: &Camera, k: f64, far: f64, sun: &(dyn Fn(Vec3) -> f64 + Sync)) {
     let (w, h) = (cv.w, cv.h);
     let rows = h.div_ceil(cv.threads).max(1);
     std::thread::scope(|s| {
         for (j, (img, depth)) in cv.img.chunks_mut(rows * w).zip(cv.depth.chunks(rows * w)).enumerate() {
             s.spawn(move || {
                 for (i, (c, &z)) in img.iter_mut().zip(depth).enumerate() {
-                    if z as f64 > far || (z as f64) < near {
+                    if z as f64 > far {
                         continue;
                     }
                     let (x, y) = ((i % w) as f64 + 0.5, (j * rows + i / w) as f64 + 0.5);

@@ -1,0 +1,119 @@
+# Builds Soaring for the Asciiverse catalog: one archive per target, named
+# soaring-<target>.tar.gz (Linux, macOS) or .zip (Windows), plus a SHA256SUMS
+# file, attached to a GitHub release (hub/catalog/SCHEMA.md, release.source =
+# "github").
+#
+# Tags look like v0.5.0. Linux builds are glibc (2.35 and newer, built on
+# Ubuntu 22.04): sound goes through ALSA and gamepads through udev, so they
+# need libasound2 and libudev1 (the manifest's system_deps). The graphics
+# card's library (Vulkan) is loaded when there is one.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "existing tag to build and release"
+        required: true
+
+env:
+  ID: soaring
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - run: sudo apt-get update -q && sudo apt-get install -qy libasound2-dev libudev-dev pkg-config
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --release --locked
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2022 }
+          - { target: aarch64-pc-windows-msvc, runner: windows-2022 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Libraries (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy libasound2-dev libudev-dev pkg-config
+      - name: Build
+        shell: bash
+        run: |
+          rustup update stable && rustup default stable
+          rustup target add ${{ matrix.target }}
+          if [ "${{ runner.os }}" = Windows ]; then
+            export RUSTFLAGS="-Ctarget-feature=+crt-static"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Package
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          mkdir -p dist stage
+          cp README.md LICENSE stage/
+          python asciiverse/licenses.py ${{ matrix.target }} stage/LICENSES-DEPENDENCIES.txt
+          out=target/${{ matrix.target }}/release/soaring
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp $out.exe stage/
+            (cd stage && 7z a -tzip "../dist/$ID-${{ matrix.target }}.zip" .)
+          else
+            cp $out stage/
+            strip stage/soaring
+            file stage/soaring
+            if [ "${{ runner.os }}" = Linux ]; then
+              # libc, libm, libgcc_s, and the two the manifest declares
+              ldd stage/soaring
+              ! ldd stage/soaring | grep -v -E 'linux-vdso|libc\.so|libm\.so|libgcc_s|ld-linux|libasound|libudev'
+            fi
+            tar -czf "dist/$ID-${{ matrix.target }}.tar.gz" -C stage .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "Soaring $TAG" \
+                 --notes "The first release: six flights over a mountain valley by sailplane, hang glider, paraglider and wingsuit, with a clubhouse, a challenge board and trick jumps."
+          gh release upload "$TAG" dist/* -R "$GITHUB_REPOSITORY" --clobber

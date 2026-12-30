@@ -1186,6 +1186,11 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    pub fn pad_x(&self) -> f64 {
+        self.pad.x
+    }
+
     pub fn moving(&self) -> bool {
         self.menu.is_some()
             || self.club.is_some()
@@ -1246,7 +1251,7 @@ impl App {
             (true, Place::Board) => " ↑↓ choose  Enter or A fly for it  Esc back ",
             (true, Place::Logbook) => " Esc back ",
             (true, _) => " Enter or A go on  Esc back ",
-            _ => " ←→ look round  Enter or A choose  1-4 fly  h help  q quit ",
+            _ => " ←→ look round  Enter or A choose  1-6 fly  h help  q quit ",
         };
         centre(buf, area.bottom() - 1, hint, bar);
         if !c.close {
@@ -2020,6 +2025,28 @@ mod screens {
 
     /// In at the door, round the room, a talk to its end, and out to fly;
     /// then an open flight, onto the board, and home again.
+    /// The front wall went dark and light as the eye came in: the building's
+    /// shadow on the grass fell on it too.
+    #[test]
+    fn the_club_walls_keep_their_light() {
+        let mut app = App::new(Blitter::Half, false);
+        app.enter_club();
+        let area = Rect::new(0, 0, 100, 30);
+        let mut seen = Vec::new();
+        for i in 0..36 {
+            app.update(0.1);
+            if i % 6 == 0 {
+                let mut buf = Buffer::empty(area);
+                app.draw(&mut buf, area);
+                // (a patch of the wall, so that its boards even out)
+                let sum: u32 = (14..26).flat_map(|x| (3..9).map(move |y| (x, y))).map(|at| if let Color::Rgb(r, ..) = buf[at].fg { r as u32 } else { 0 }).sum();
+                seen.push(sum / 72);
+            }
+        }
+        let (lo, hi) = (seen.iter().min().unwrap(), seen.iter().max().unwrap());
+        assert!(hi - lo < 25, "{seen:?}");
+    }
+
     #[test]
     fn a_visit_to_the_club() {
         let mut app = App::new(crate::blit::Blitter::Half, false);

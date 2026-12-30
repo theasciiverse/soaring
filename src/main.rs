@@ -17,6 +17,8 @@ mod mesh;
 mod octants;
 mod pad;
 mod people;
+#[cfg(test)]
+mod preview;
 mod render;
 mod score;
 mod terrain;

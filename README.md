@@ -5,6 +5,8 @@ a hang glider or a paraglider over a ray-marched mountain valley, find rising
 air under the cumulus and along the slopes, fly the rings, and land back on the
 club's strip. Or jump off the summit in a wingsuit and fly the gorge.
 
+Install it with `av install soaring`, or build it:
+
 ```
 cargo run --release
 ```
@@ -64,7 +66,7 @@ libudev (`libudev1`); the sound needs ALSA
 the graphics card.
 Use `RUST_LOG=soaring=debug` for the session log, as gilrs is chatty.
 
-An Asciiverse title, in development. The ASCII glyph shapes are measured
+An [Asciiverse](https://asciiverse.sh) title. The ASCII glyph shapes are measured
 from DejaVu Sans Mono.
 
 ## Licence
